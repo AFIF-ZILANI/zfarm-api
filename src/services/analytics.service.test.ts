@@ -162,7 +162,7 @@ describe("AnalyticsService", () => {
         expect(performance.live_count).toBe(680); // 1000 - 20 - 300
         expect(performance.cumulative_died).toBe(20);
         expect(performance.cumulative_mortality_rate).toBeCloseTo(0.02, 4);
-        expect(performance.latest_average_weight_grams?.toNumber()).toBe(500);
+        expect(performance.latest_average_weight_grams).toBe(500);
     });
 
     test("batchesPerformance('RUNNING') includes this batch with the same numbers as the single-batch endpoint", async () => {
@@ -172,7 +172,7 @@ describe("AnalyticsService", () => {
         expect(row!.live_count).toBe(680);
         expect(row!.cumulative_died).toBe(20);
         expect(row!.cumulative_mortality_rate).toBeCloseTo(0.02, 4);
-        expect(row!.latest_average_weight_grams?.toNumber()).toBe(500);
+        expect(row!.latest_average_weight_grams).toBe(500);
     });
 
     test("batchesPerformance with no status filter includes batches of any status", async () => {
@@ -259,11 +259,11 @@ describe("AnalyticsService", () => {
         )!;
         // FCR's live weight at the day-2 weighing: 500 g x 680 alive that morning + 590 kg sold before it
         expect(row.weight_kg).toBeCloseTo(340 + 590, 6);
-        expect(row.fcr_day).toBe(2);
+        expect(row.snapshot_day).toBe(2);
         expect(row.feed_kg).toBeNull();
         expect(row.fcr).toBeNull();
         expect(Number(row.cost_to_date)).toBe(2000); // the direct expense; the feed was never purchased (unknown cost)
-        expect(Number(row.cost_per_kg)).toBeCloseTo(2000 / 930, 4);
+        expect(row.cost_per_kg).toBeCloseTo(2000 / 930, 2); // the expense was before the day-2 weighing
     });
 
     test("batchesPerformance computes FCR once the feed bag has a kg conversion; feedTrend sums it as KG", async () => {

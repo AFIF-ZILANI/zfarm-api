@@ -1,0 +1,148 @@
+import { cycleDay, farmDay } from "@lib/farm-day";
+
+/**
+ * The one place the farm's FCR, cost per kg and average weight are worked out. Every page reads it.
+ *
+ * The farm weighs weekly: weighed on day 8 = after the feed of days 1-7. Each weighing is a snapshot of the
+ * batch at that moment, the morning of the weighing day:
+ *
+ *   average weight  bird-weighted across the houses weighed that day: Σ(house avg × its birds) ÷ Σ birds
+ *   live weight     birds alive that morning × that average, plus kg already sold
+ *   FCR             feed eaten before that day ÷ live weight       (Aviagen's basis: chicks' placement weight
+ *                                                                   included, dead birds not added back)
+ *   cost per kg     cost before that day ÷ live weight
+ *
+ * Feed and cost after the weighing wait for the next one, so the figure doesn't drift between weighings.
+ * Once every bird has gone the batch's final figures are all feed and all cost ÷ all kg sold.
+ */
+export type SnapshotInput = {
+    starting_date: Date;
+    /** Last day bird-days count: actual_end_date, or now for a running batch. */
+    end_date: Date;
+    placed: number;
+    /** Birds on hand now. */
+    live: number;
+    moves: { date: Date; from: string | null; to: string | null; qty: number; reason: string }[];
+    deaths: { date: Date; house_id: string; count: number }[];
+    sales: { date: Date; birds: number; kg: number; houses: { house_id: string; birds: number }[] }[];
+    /** kg null = a feed item with no kg conversion: the total can't be known, so neither can FCR. */
+    feed: { date: Date; kg: number | null }[];
+    /** The batch's own costs, dated: chicks, stock used, direct expenses, depreciation. */
+    costs: { date: Date; amount: number }[];
+    /** The batch's share of each month's farm-wide costs ("2026-11"), split by bird-days. */
+    shared: { month: string; amount: number }[];
+    weighings: { date: Date; house_id: string; grams: number }[];
+};
+
+export type Snapshot = {
+    /** The weighing day; null = the final figures, every bird gone. */
+    day: number | null;
+    avg_weight_g: number | null;
+    /** Birds alive that morning (0 for the final figures). */
+    birds: number;
+    weight_kg: number;
+    feed_kg: number | null;
+    fcr: number | null;
+    cost: number;
+    cost_per_kg: number | null;
+};
+
+const r = (n: number, dp: number) => Number(n.toFixed(dp));
+
+export function batchSnapshots(b: SnapshotInput): { weighings: Snapshot[]; current: Snapshot | null } {
+    const day = (d: Date) => cycleDay(b.starting_date, d);
+    // Bird-days (for shared costs) run to the batch's end; the day arrays also reach any later-dated entry.
+    const last = day(b.end_date);
+    const span = Math.max(
+        last,
+        ...[...b.moves, ...b.deaths, ...b.sales, ...b.weighings].map((x) => day(x.date)),
+    );
+
+    // Change in birds per day, felt from the next morning (a death on day 8 still counts at day 8's weighing).
+    const total = new Array<number>(span + 2).fill(0);
+    const house = new Map<string, number[]>();
+    const bump = (h: string | null, d: Date, by: number) => {
+        if (!h) return;
+        const row = house.get(h) ?? new Array<number>(span + 2).fill(0);
+        row[day(d)]! += by;
+        house.set(h, row);
+    };
+    for (const m of b.moves) {
+        bump(m.from, m.date, -m.qty);
+        bump(m.to, m.date, m.qty);
+        // Only a one-sided ADJUSTMENT changes the flock (a force-close takes the rest off); INITIAL is `placed`.
+        if (m.reason === "ADJUSTMENT" && !m.from !== !m.to) total[day(m.date)]! += m.to ? m.qty : -m.qty;
+    }
+    for (const x of b.deaths) {
+        bump(x.house_id, x.date, -x.count);
+        total[day(x.date)]! -= x.count;
+    }
+    for (const s of b.sales) {
+        for (const h of s.houses) bump(h.house_id, s.date, -h.birds);
+        total[day(s.date)]! -= s.birds;
+    }
+    // Birds the morning of day d: everything before it.
+    const alive = [0, b.placed];
+    for (let d = 2; d <= span + 1; d++) alive[d] = alive[d - 1]! + total[d - 1]!;
+    const birdsIn = (h: string, d: number) => (house.get(h) ?? []).slice(1, d).reduce((s, v) => s + v, 0);
+
+    // Shared costs land across their month by bird-days, so a weighing on the 10th carries a third of it.
+    const startDay = farmDay(b.starting_date).getTime();
+    const monthOf = (d: number) => new Date(startDay + (d - 1) * 86_400_000).toISOString().slice(0, 7);
+    const birdDays = (month: string, before: number) => {
+        let sum = 0;
+        for (let d = 1; d < before && d <= last; d++) if (monthOf(d) === month) sum += Math.max(alive[d]!, 0);
+        return sum;
+    };
+    const sharedBefore = (d: number) =>
+        b.shared.reduce((s, m) => {
+            const all = birdDays(m.month, last + 1);
+            return s + (all > 0 ? (m.amount * birdDays(m.month, d)) / all : monthOf(d) > m.month ? m.amount : 0);
+        }, 0);
+
+    const feedBefore = (d: number) => {
+        let kg = 0;
+        for (const f of b.feed) {
+            if (day(f.date) >= d) continue;
+            if (f.kg === null) return null;
+            kg += f.kg;
+        }
+        return kg;
+    };
+    const snap = (at: number | null, avg: number | null, birds: number, weight: number, feed: number | null, cost: number): Snapshot => ({
+        day: at,
+        avg_weight_g: avg === null ? null : r(avg, 1),
+        birds,
+        weight_kg: r(weight, 3),
+        feed_kg: feed === null ? null : r(feed, 3),
+        fcr: feed && weight > 0 ? r(feed / weight, 3) : null,
+        cost: r(cost, 2),
+        cost_per_kg: cost > 0 && weight > 0 ? r(cost / weight, 2) : null,
+    });
+
+    const days = [...new Set(b.weighings.map((w) => day(w.date)))].sort((x, y) => x - y);
+    const weighings = days.map((d) => {
+        const samples = b.weighings.filter((w) => day(w.date) === d);
+        const counts = samples.map((w) => Math.max(birdsIn(w.house_id, d), 0));
+        const counted = counts.reduce((s, n) => s + n, 0);
+        // A house with no recorded birds that morning (placement day, old data) can't weigh in: plain mean then.
+        const avg =
+            counted > 0
+                ? samples.reduce((s, w, i) => s + w.grams * counts[i]!, 0) / counted
+                : samples.reduce((s, w) => s + w.grams, 0) / samples.length;
+        const sold = b.sales.filter((s) => day(s.date) < d);
+        const birds = Math.max(alive[d]!, 0);
+        const weight = (birds * avg) / 1000 + sold.reduce((s, x) => s + x.kg, 0);
+        const cost = b.costs.filter((c) => day(c.date) < d).reduce((s, c) => s + c.amount, 0) + sharedBefore(d);
+        return snap(d, avg, birds, weight, feedBefore(d), cost);
+    });
+
+    let current: Snapshot | null = weighings.filter((w) => w.day! > 1).at(-1) ?? null;
+    if (b.live === 0 && b.sales.length > 0) {
+        const kg = b.sales.reduce((s, x) => s + x.kg, 0);
+        const sold = b.sales.reduce((s, x) => s + x.birds, 0);
+        const cost = b.costs.reduce((s, c) => s + c.amount, 0) + b.shared.reduce((s, m) => s + m.amount, 0);
+        current = snap(null, sold > 0 ? (kg * 1000) / sold : null, 0, kg, feedBefore(Infinity), cost);
+    }
+    return { weighings, current };
+}
