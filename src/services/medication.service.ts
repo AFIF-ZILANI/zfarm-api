@@ -1,3 +1,4 @@
+import { assertBatchOpen } from "@lib/batch-guards";
 import prisma from "@lib/db";
 import { handlePrismaWriteError } from "@lib/prisma-errors";
 import { assertCaseOfBatch } from "@services/disease-case.service";
@@ -20,6 +21,7 @@ export const MedicationService = {
 
     async create(data: CreateMedicationInput) {
         try {
+            await assertBatchOpen(prisma, data.batch_id);
             if (data.disease_case_id !== undefined)
                 await assertCaseOfBatch(prisma, data.disease_case_id, data.batch_id);
             return await prisma.medications.create({
