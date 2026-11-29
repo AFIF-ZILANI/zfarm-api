@@ -257,8 +257,9 @@ describe("AnalyticsService", () => {
         const row = (await AnalyticsService.batchesPerformance("RUNNING")).find(
             (r) => r.batch_id === batchId,
         )!;
-        // 500 g x 680 alive + 590 kg sold - 1000 chicks x 40 g
-        expect(row.weight_gain_kg).toBeCloseTo(340 + 590 - 40, 6);
+        // FCR's live weight at the day-2 weighing: 500 g x 680 alive that morning + 590 kg sold before it
+        expect(row.weight_kg).toBeCloseTo(340 + 590, 6);
+        expect(row.fcr_day).toBe(2);
         expect(row.feed_kg).toBeNull();
         expect(row.fcr).toBeNull();
         expect(Number(row.cost_to_date)).toBe(2000); // the direct expense; the feed was never purchased (unknown cost)
@@ -274,7 +275,7 @@ describe("AnalyticsService", () => {
                 (r) => r.batch_id === batchId,
             )!;
             expect(row.feed_kg).toBeCloseTo(125, 6);
-            expect(row.fcr).toBeCloseTo(125 / 890, 6);
+            expect(row.fcr).toBeCloseTo(125 / 930, 3); // day 1's feed against the day-2 weighing
 
             const today = new Date().toISOString().slice(0, 10);
             const trend = await AnalyticsService.feedTrend(30);

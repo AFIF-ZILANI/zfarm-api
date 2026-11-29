@@ -14,6 +14,7 @@ import type { FinancialDashboardQuery } from "@validators/analytics.validator";
 export { kgPerBaseUnit } from "@lib/unit-conversion";
 import { kgPerBaseUnit } from "@lib/unit-conversion";
 import { cycleDay } from "@lib/farm-day";
+import { fcrSnapshot } from "@lib/fcr";
 
 // Reporting is deliberately read-only against every other module's tables
 // (system-design-arc.md §3) -- no state of its own, only queries.
@@ -112,17 +113,16 @@ export const AnalyticsService = {
             directExpenses,
             depreciation,
         ] = await Promise.all([
-            prisma.mortalityLog.groupBy({
-                by: ["batch_id"],
+            prisma.mortalityLog.findMany({
                 where: { batch_id: { in: batchIds } },
-                _sum: { count_died: true },
+                select: { batch_id: true, date: true, count_died: true },
             }),
             prisma.weightRecords.findMany({
                 where: { batch_id: { in: batchIds } },
                 // Several houses can be weighed on one day now that date is a day, not a timestamp;
                 // the most recently entered sample wins the tie.
                 orderBy: [{ date: "desc" }, { created_at: "desc" }],
-                select: { id: true, batch_id: true, average_wt_grams: true, date: true },
+                select: { id: true, batch_id: true, house_id: true, average_wt_grams: true, date: true },
             }),
             prisma.consumption.findMany({
                 where: { batch_id: { in: batchIds } },
@@ -130,6 +130,7 @@ export const AnalyticsService = {
                     batch_id: true,
                     item_id: true,
                     base_quantity: true,
+                    date: true,
                     item: {
                         select: {
                             category: true,
@@ -139,10 +140,9 @@ export const AnalyticsService = {
                     },
                 },
             }),
-            prisma.birdSale.groupBy({
-                by: ["batch_id"],
+            prisma.birdSale.findMany({
                 where: { batch_id: { in: batchIds } },
-                _sum: { net_weight: true },
+                select: { batch_id: true, sale_date: true, birds_count: true, net_weight: true },
             }),
             prisma.purchaseItem.groupBy({
                 by: ["batch_id", "item_id", "purchase_id"],
@@ -187,9 +187,17 @@ export const AnalyticsService = {
         for (const e of directExpenses) addCost(e.batch_id, e._sum.amount);
         for (const d of depreciation) addCost(d.batch_id, d._sum.amount);
 
-        // FCR is null for a batch when any of its feed can't be expressed in kg -- a partial
-        // feed total would print a flattering ratio, which is worse than none.
-        const feedKgByBatch = new Map<string, number | null>();
+        const group = <T extends { batch_id: string | null }>(rows: T[]) => {
+            const out = new Map<string, T[]>();
+            for (const r of rows) {
+                if (!r.batch_id) continue;
+                const list = out.get(r.batch_id) ?? [];
+                list.push(r);
+                out.set(r.batch_id, list);
+            }
+            return out;
+        };
+        const feedByBatch = new Map<string, { date: Date; kg: number | null }[]>();
         for (const c of consumptions) {
             if (!c.batch_id) continue;
             // ponytail: unpurchased item = unknown cost, skipped (same rule as getItemAvgCosts' callers).
@@ -204,21 +212,14 @@ export const AnalyticsService = {
             }
             if (c.item.category !== "FEED") continue;
             const kgPerUnit = kgPerBaseUnit(c.item.unit, c.item.itemUnits);
-            const soFar = feedKgByBatch.has(c.batch_id) ? feedKgByBatch.get(c.batch_id)! : 0;
-            feedKgByBatch.set(
-                c.batch_id,
-                kgPerUnit === null || soFar === null
-                    ? null
-                    : soFar + c.base_quantity.toNumber() * kgPerUnit,
-            );
+            const list = feedByBatch.get(c.batch_id) ?? [];
+            list.push({ date: c.date, kg: kgPerUnit === null ? null : c.base_quantity.toNumber() * kgPerUnit });
+            feedByBatch.set(c.batch_id, list);
         }
 
-        const soldKgByBatch = new Map(
-            soldByBatch.map((s) => [s.batch_id, s._sum.net_weight?.toNumber() ?? 0]),
-        );
-        const diedByBatch = new Map(
-            mortalityByBatch.map((m) => [m.batch_id, m._sum.count_died ?? 0]),
-        );
+        const salesByBatch = group(soldByBatch);
+        const deathsByBatch = group(mortalityByBatch);
+        const weighingsByBatch = group(weightRecords);
         // Newest first: the first record seen per batch is its latest weighing, the last is the placement
         // weighing written at batch creation. A batch with only that one has no live weight yet.
         const latestWeightByBatch = new Map<string, (typeof weightRecords)[number]>();
@@ -231,7 +232,10 @@ export const AnalyticsService = {
 
         return batches.map((batch) => {
             const liveCount = batch.houseBalances.reduce((sum, b) => sum + b.quantity, 0);
-            const died = diedByBatch.get(batch.id) ?? 0;
+            const deaths = deathsByBatch.get(batch.id) ?? [];
+            const sales = salesByBatch.get(batch.id) ?? [];
+            const died = deaths.reduce((s, d) => s + d.count_died, 0);
+            const soldKg = sales.reduce((s, x) => s + x.net_weight.toNumber(), 0);
             const startWeight = startWeightByBatch.get(batch.id);
             const latest = latestWeightByBatch.get(batch.id);
             const latestWeight = latest?.id === startWeight?.id ? undefined : latest;
@@ -240,14 +244,22 @@ export const AnalyticsService = {
             // ponytail: one house's latest sample stands in for the whole batch; weight by house balance if houses diverge.
             const producedKg = latestWeight
                 ? (latestWeight.average_wt_grams.toNumber() * liveCount) / 1000 +
-                  (soldKgByBatch.get(batch.id) ?? 0)
+                  soldKg
                 : null;
-            const gainKg =
-                producedKg === null
-                    ? null
-                    : producedKg -
-                      (batch.initial_chick_count * (startWeight?.average_wt_grams.toNumber() ?? 0)) / 1000;
-            const feedKg = feedKgByBatch.has(batch.id) ? feedKgByBatch.get(batch.id)! : 0;
+            const birdsIn = new Map(batch.houseBalances.map((h) => [h.house_id, h.quantity]));
+            const fcr = fcrSnapshot({
+                starting_date: batch.starting_date,
+                placed: batch.initial_chick_count,
+                feed: feedByBatch.get(batch.id) ?? [],
+                deaths: deaths.map((d) => ({ date: d.date, count: d.count_died })),
+                sales: sales.map((x) => ({ date: x.sale_date, birds: x.birds_count, kg: x.net_weight.toNumber() })),
+                weighings: (weighingsByBatch.get(batch.id) ?? []).map((w) => ({
+                    date: w.date,
+                    grams: w.average_wt_grams.toNumber(),
+                    birds: birdsIn.get(w.house_id) ?? 0,
+                })),
+                live: liveCount,
+            });
             const cost = costByBatch.get(batch.id) ?? zero;
             return {
                 batch_id: batch.id,
@@ -261,9 +273,10 @@ export const AnalyticsService = {
                 actual_end_date: batch.actual_end_date,
                 latest_average_weight_grams: latestWeight?.average_wt_grams ?? null,
                 latest_weight_date: latestWeight?.date ?? null,
-                feed_kg: feedKg,
-                weight_gain_kg: gainKg,
-                fcr: feedKg && gainKg && gainKg > 0 ? feedKg / gainKg : null,
+                feed_kg: fcr.feed_kg,
+                weight_kg: fcr.weight_kg,
+                fcr: fcr.fcr,
+                fcr_day: fcr.day,
                 cost_to_date: cost.toString(),
                 cost_per_kg:
                     producedKg && producedKg > 0 && !cost.isZero()

@@ -275,6 +275,7 @@ export const BatchStockService = {
             birds: 0,
         }));
         const dayOf = (d: Date) => Math.min(cycleDay(batch.starting_date, d), days) - 1;
+        let feedKgComplete = true;
         for (const c of consumed) {
             const item = itemById.get(c.item_id)!;
             const row = daily[dayOf(c.date)]!;
@@ -290,6 +291,7 @@ export const BatchStockService = {
             if (item.category === "FEED") {
                 const perKg = kgPerBaseUnit(item.unit, item.itemUnits);
                 if (perKg !== null) row.feed_kg += c.base_quantity.toNumber() * perKg;
+                else feedKgComplete = false;
             }
         }
         const lost = new Array<number>(days).fill(0);
@@ -321,6 +323,8 @@ export const BatchStockService = {
             /** Items with no purchase price to cost them at -- left out of total_cost. */
             uncosted_items: rows.filter((r) => r.cost === null).map((r) => r.item_name),
             daily,
+            /** False when some feed has no kg conversion: daily feed_kg leaves it out, so it can't back an FCR. */
+            feed_kg_complete: feedKgComplete,
         };
     },
 };
