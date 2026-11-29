@@ -212,6 +212,7 @@ describe("TaskAssignmentService", () => {
             status: "PENDING",
             due_from: new Date("2026-09-03T00:00:00Z"),
             due_to: new Date("2026-09-03T23:59:59Z"),
+            order: "asc",
             page: 1,
             limit: 100,
         });
@@ -219,6 +220,21 @@ describe("TaskAssignmentService", () => {
         expect(rows.some((r) => r.id === pending.id)).toBe(true);
         expect(rows.some((r) => r.id === done.id)).toBe(false);
         expect(rows.every((r) => r.status === "PENDING")).toBe(true);
+    });
+
+    test("overdue = pending and past due; order desc puts the latest due first", async () => {
+        const late = await newAssignment({ due_at: new Date(Date.now() - 2 * 86400_000) });
+        const later = await newAssignment({ due_at: new Date(Date.now() - 86400_000) });
+        const upcoming = await newAssignment({ due_at: new Date(Date.now() + 86400_000) });
+        const lateDone = await newAssignment({ due_at: new Date(Date.now() - 3 * 86400_000) });
+        await TaskAssignmentService.complete(lateDone.id, {});
+
+        const { rows } = await TaskAssignmentService.getAll({ employee_id: employeeId, overdue: "true", order: "desc", page: 1, limit: 100 });
+        const ids = rows.map((r) => r.id);
+        expect(ids).toContain(late.id);
+        expect(ids).not.toContain(upcoming.id);
+        expect(ids).not.toContain(lateDone.id);
+        expect(ids.indexOf(later.id)).toBeLessThan(ids.indexOf(late.id));
     });
 
     test("getById on a missing assignment is a not-found", async () => {
