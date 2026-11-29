@@ -71,7 +71,7 @@ export const BatchStockService = {
         const [moves, consumed, openUnits, deaths, sales, chickLines] = await Promise.all([
             prisma.batchHouseAllocation.findMany({
                 where: { batch_id: batchId },
-                select: { to_house_id: true, occurred_at: true },
+                select: { to_house_id: true, from_house_id: true, occurred_at: true, quantity: true, reason: true },
             }),
             prisma.consumption.findMany({
                 where: { batch_id: batchId },
@@ -275,7 +275,6 @@ export const BatchStockService = {
             birds: 0,
         }));
         const dayOf = (d: Date) => Math.min(cycleDay(batch.starting_date, d), days) - 1;
-        let feedKgComplete = true;
         for (const c of consumed) {
             const item = itemById.get(c.item_id)!;
             const row = daily[dayOf(c.date)]!;
@@ -291,12 +290,15 @@ export const BatchStockService = {
             if (item.category === "FEED") {
                 const perKg = kgPerBaseUnit(item.unit, item.itemUnits);
                 if (perKg !== null) row.feed_kg += c.base_quantity.toNumber() * perKg;
-                else feedKgComplete = false;
             }
         }
         const lost = new Array<number>(days).fill(0);
         for (const m of deaths) lost[dayOf(m.date)]! += m.count_died;
         for (const s of sales) lost[dayOf(s.sale_date)]! += s.birds_count;
+        // A one-sided ADJUSTMENT changes the flock (a force-close takes the rest off), as in lib/batch-snapshot.
+        for (const m of moves)
+            if (m.reason === "ADJUSTMENT" && !m.from_house_id !== !m.to_house_id)
+                lost[dayOf(m.occurred_at)]! += m.to_house_id ? -m.quantity : m.quantity;
         let alive = batch.initial_chick_count;
         for (const [i, row] of daily.entries()) {
             row.birds = alive;
@@ -323,8 +325,6 @@ export const BatchStockService = {
             /** Items with no purchase price to cost them at -- left out of total_cost. */
             uncosted_items: rows.filter((r) => r.cost === null).map((r) => r.item_name),
             daily,
-            /** False when some feed has no kg conversion: daily feed_kg leaves it out, so it can't back an FCR. */
-            feed_kg_complete: feedKgComplete,
         };
     },
 };
