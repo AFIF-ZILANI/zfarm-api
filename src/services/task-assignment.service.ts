@@ -22,21 +22,23 @@ const withTask = {
 
 export const TaskAssignmentService = {
     async getAll(query: ListTaskAssignmentsQuery) {
+        const overdue = query.overdue === "true";
         const dueRange = {
             ...(query.due_from !== undefined && { gte: query.due_from }),
             ...(query.due_to !== undefined && { lte: query.due_to }),
+            ...(overdue && { lt: new Date() }),
         };
         const where = {
             ...(query.employee_id !== undefined && { employee_id: query.employee_id }),
             ...(query.house_id !== undefined && { house_id: query.house_id }),
-            ...(query.status !== undefined && { status: query.status }),
+            ...(overdue ? { status: "PENDING" as const } : query.status !== undefined && { status: query.status }),
             ...(Object.keys(dueRange).length > 0 && { due_at: dueRange }),
         };
         const [rows, total] = await Promise.all([
             prisma.employeeTaskAssignment.findMany({
                 where,
                 include: withTask,
-                orderBy: { due_at: "asc" },
+                orderBy: { due_at: query.order },
                 ...toSkipTake(query),
             }),
             prisma.employeeTaskAssignment.count({ where }),

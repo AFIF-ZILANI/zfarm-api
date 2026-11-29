@@ -43,6 +43,10 @@ export const listTaskAssignmentsQuerySchema = paginationQuerySchema.extend({
     status: taskStatus.optional(),
     due_from: z.coerce.date().optional(),
     due_to: z.coerce.date().optional(),
+    // Pending and past due right now. Overrides status: it's a state of time, not a stored status.
+    overdue: z.enum(["true", "false"]).optional(),
+    // Due date order; finished work reads newest first.
+    order: z.enum(["asc", "desc"]).default("asc"),
 });
 
 export type CreateTaskAssignmentInput = z.infer<typeof createTaskAssignmentSchema> & { assigned_by_id: string };
