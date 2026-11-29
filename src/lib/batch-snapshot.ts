@@ -8,12 +8,14 @@ import { cycleDay, farmDay } from "@lib/farm-day";
  *
  *   average weight  bird-weighted across the houses weighed that day: Σ(house avg × its birds) ÷ Σ birds
  *   live weight     birds alive that morning × that average, plus kg already sold
- *   FCR             feed eaten before that day ÷ live weight       (Aviagen's basis: chicks' placement weight
- *                                                                   included, dead birds not added back)
- *   cost per kg     cost before that day ÷ live weight
+ *   weight gain     live weight − the chicks' weight at placement (all placed × the Day-1 average)
+ *   FCR             feed eaten before that day ÷ weight gain       (the gain basis Sonali results are reported
+ *                                                                   on; dead birds not added back)
+ *   cost per kg     cost before that day ÷ live weight              (what a kg sold cost to raise)
  *
  * Feed and cost after the weighing wait for the next one, so the figure doesn't drift between weighings.
- * Once every bird has gone the batch's final figures are all feed and all cost ÷ all kg sold.
+ * Once every bird has gone the batch's final figures: all feed ÷ (all kg sold − placement weight), and all
+ * cost ÷ all kg sold.
  */
 export type SnapshotInput = {
     starting_date: Date;
@@ -41,6 +43,8 @@ export type Snapshot = {
     /** Birds alive that morning (0 for the final figures). */
     birds: number;
     weight_kg: number;
+    /** Live weight less the chicks' placement weight; null without a Day-1 weighing to take it from. */
+    gain_kg: number | null;
     feed_kg: number | null;
     fcr: number | null;
     cost: number;
@@ -109,13 +113,19 @@ export function batchSnapshots(b: SnapshotInput): { weighings: Snapshot[]; curre
         }
         return kg;
     };
+    // The placement weighing written at batch creation: Day 1, before any feed.
+    const placement = b.weighings.filter((w) => day(w.date) === 1);
+    const startKg = placement.length
+        ? (b.placed * placement.reduce((s, w) => s + w.grams, 0)) / placement.length / 1000
+        : null;
     const snap = (at: number | null, avg: number | null, birds: number, weight: number, feed: number | null, cost: number): Snapshot => ({
         day: at,
         avg_weight_g: avg === null ? null : r(avg, 1),
         birds,
         weight_kg: r(weight, 3),
+        gain_kg: startKg === null ? null : r(weight - startKg, 3),
         feed_kg: feed === null ? null : r(feed, 3),
-        fcr: feed && weight > 0 ? r(feed / weight, 3) : null,
+        fcr: feed && startKg !== null && weight - startKg > 0 ? r(feed / (weight - startKg), 3) : null,
         cost: r(cost, 2),
         cost_per_kg: cost > 0 && weight > 0 ? r(cost / weight, 2) : null,
     });
