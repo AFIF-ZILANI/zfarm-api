@@ -1,3 +1,4 @@
+import { assertBatchOpen } from "@lib/batch-guards";
 import prisma from "@lib/db";
 import { handlePrismaWriteError } from "@lib/prisma-errors";
 import { farmDay } from "@lib/farm-day";
@@ -29,6 +30,7 @@ export const WeightRecordService = {
     // sent, so a weighing at 5 a.m. Dhaka time isn't filed under yesterday.
     async create(data: CreateWeightRecordInput) {
         try {
+            if (data.batch_id !== undefined) await assertBatchOpen(prisma, data.batch_id);
             return await prisma.weightRecords.create({
                 data: {
                     house_id: data.house_id,

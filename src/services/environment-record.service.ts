@@ -1,3 +1,4 @@
+import { assertBatchOpen } from "@lib/batch-guards";
 import prisma from "@lib/db";
 import { handlePrismaWriteError } from "@lib/prisma-errors";
 import { toSkipTake, buildMeta } from "@lib/pagination";
@@ -25,6 +26,7 @@ export const EnvironmentRecordService = {
 
     async create(data: CreateEnvironmentRecordInput) {
         try {
+            if (data.batch_id) await assertBatchOpen(prisma, data.batch_id);
             return await prisma.environmentRecords.create({
                 data: {
                     ...data,

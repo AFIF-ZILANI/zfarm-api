@@ -1,3 +1,4 @@
+import { assertBatchOpen } from "@lib/batch-guards";
 import prisma from "@lib/db";
 import { assertHouseActive } from "@lib/active-guards";
 import { AppError } from "@lib/app-error";
@@ -34,6 +35,8 @@ export const MortalityLogService = {
         try {
             return await prisma.$transaction(async (tx) => {
                 await assertHouseActive(tx, data.house_id);
+                // A finalised batch's flock count is settled: a late death would change its mortality and balances.
+                await assertBatchOpen(tx, data.batch_id);
                 if (data.disease_case_id !== undefined)
                     await assertCaseOfBatch(tx, data.disease_case_id, data.batch_id);
                 // Guard and decrement are one statement: two concurrent logs can't both pass a
