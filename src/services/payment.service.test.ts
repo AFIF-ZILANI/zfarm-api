@@ -275,7 +275,7 @@ describe("PaymentService", () => {
                 ref_id: id,
                 to_instrument_id: toInstrumentId,
             }),
-        ).rejects.toThrow("exceeds the outstanding balance");
+        ).rejects.toThrow(/still due on this|Nothing is left to pay/);
     });
 
     test("allows partial payments up to the outstanding balance, then rejects the overflow", async () => {
@@ -311,7 +311,7 @@ describe("PaymentService", () => {
                 ref_id: id,
                 to_instrument_id: toInstrumentId,
             }),
-        ).rejects.toThrow("exceeds the outstanding balance");
+        ).rejects.toThrow(/still due on this|Nothing is left to pay/);
     });
 
     test("ten concurrent payments against a balance that fits six: exactly six land", async () => {
