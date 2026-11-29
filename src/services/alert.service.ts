@@ -61,6 +61,7 @@ async function upsertActiveAlert(draft: AlertDraft) {
     if (existing) {
         const same =
             existing.title === fields.title &&
+            existing.type === fields.type &&
             existing.level === fields.level &&
             existing.description === fields.description &&
             existing.audience.join() === fields.audience.join();
@@ -107,8 +108,7 @@ async function checkLowStock(): Promise<Raised> {
         if (negative || (item.reorder_level !== null && balance.lessThan(item.reorder_level))) {
             // ponytail: this string is a live FK code (ItemCategory.code) a user can rename via Settings,
             // which silently breaks this comparison with no error -- needs a stable-key mechanism if this keeps mattering.
-            const type =
-                item.category === "MEDICINE" || item.category === "VACCINE" ? "MEDICINE" : "FEED";
+            const type = ["MEDICINE", "VACCINE", "SUPPLEMENT"].includes(item.category) ? "MEDICINE" : "FEED";
             const empty = balance.lessThanOrEqualTo(0);
             await raise(raised, {
                 type,

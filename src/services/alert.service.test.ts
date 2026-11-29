@@ -110,6 +110,38 @@ describe("AlertService", () => {
         expect(matchesAfterRescan.length).toBe(1); // still just one, not duplicated
     });
 
+    test("a supplement's low stock is a Medicine alert, and a scan re-types an open Feed one", async () => {
+        const item = await prisma.item.create({
+            data: {
+                name: `Scan Supplement ${crypto.randomUUID()}`,
+                normalized_key: `scan supplement ${crypto.randomUUID()}`,
+                category: "SUPPLEMENT",
+                unit: "LITER",
+                reorder_level: 5,
+            },
+        });
+        createdItemIds.push(item.id);
+        // As the scan raised it before supplements counted as medicine.
+        const old = await prisma.alerts.create({
+            data: {
+                title: `${item.name} is out of stock`,
+                type: "FEED",
+                level: "CRITICAL",
+                description: "Current balance 0, reorder level 5",
+                audience: ["ADMIN", "MANAGER"],
+                dedupe_key: `LOW_STOCK:${item.id}`,
+                related_id: item.id,
+                issued_at: new Date(),
+                idempotency_key: crypto.randomUUID(),
+            },
+        });
+        createdAlertIds.push(old.id);
+
+        await AlertService.runScan();
+        const open = await prisma.alerts.findMany({ where: { related_id: item.id, status: "ACTIVE" } });
+        expect(open.map((a) => [a.id, a.type])).toEqual([[old.id, "MEDICINE"]]);
+    });
+
     test("scan reminds about a batch due for sale soon, warns once the date passes, and clears on close", async () => {
         const make = (days: number) =>
             prisma.batches.create({

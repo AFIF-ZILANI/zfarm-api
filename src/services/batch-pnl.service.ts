@@ -26,12 +26,14 @@ export type Section = "CHICKS" | "FEED" | "HEALTH" | "SUPPLIES" | "DIRECT" | "DE
 export const SECTION_LABELS: Record<Section, string> = {
     CHICKS: "Chicks",
     FEED: "Feed",
-    HEALTH: "Medicine & vaccines",
-    SUPPLIES: "Bedding & supplements",
+    HEALTH: "Medicine, vaccines & supplements",
+    SUPPLIES: "Bedding & other supplies",
     DIRECT: "Direct expenses",
     DEPRECIATION: "Equipment depreciation",
 };
-const HEALTH = new Set(["MEDICINE", "VACCINE"]);
+// Supplements (vitamins, minerals, liver tonics) go in the water by course like medicine, so they're read
+// together -- as the batch's Consumption tab (BatchStockService) already does.
+const HEALTH = new Set(["MEDICINE", "VACCINE", "SUPPLEMENT"]);
 
 const D = (v: Prisma.Decimal | number | string | null | undefined) => new Prisma.Decimal(v ?? 0);
 const n = (d: Prisma.Decimal | number) => Number(D(d).toFixed(2));
