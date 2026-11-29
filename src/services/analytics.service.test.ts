@@ -275,7 +275,8 @@ describe("AnalyticsService", () => {
                 (r) => r.batch_id === batchId,
             )!;
             expect(row.feed_kg).toBeCloseTo(125, 6);
-            expect(row.fcr).toBeCloseTo(125 / 930, 3); // day 1's feed against the day-2 weighing
+            // day 1's feed against the gain at the day-2 weighing: 930 kg live - 1000 chicks x 40 g
+            expect(row.fcr).toBeCloseTo(125 / 890, 3);
 
             const today = new Date().toISOString().slice(0, 10);
             const trend = await AnalyticsService.feedTrend(30);

@@ -34,8 +34,10 @@ test("weighed day 8: feed and cost of days 1-7 against the birds alive that morn
         avg_weight_g: 200,
         birds: 990, // day 8's deaths came after the morning weighing
         weight_kg: 198,
+        gain_kg: 158, // less the 1000 chicks x 40 g placed
         feed_kg: 140, // days 1-7, not the 400 kg eaten through day 20
-        fcr: Number((140 / 198).toFixed(3)),
+        fcr: Number((140 / 158).toFixed(3)), // on the gain
+        // cost per kg stays on live weight: what a kg sold cost to raise
         cost: 54_400, // the day-12 cost waits for the next weighing
         cost_per_kg: Number((54_400 / 198).toFixed(2)),
     });
@@ -114,9 +116,20 @@ test("sales before the weighing add their kg; every bird gone gives the final fi
         avg_weight_g: 820,
         birds: 0,
         weight_kg: 820,
+        gain_kg: 780,
         feed_kg: 400,
-        fcr: Number((400 / 820).toFixed(3)),
+        fcr: Number((400 / 780).toFixed(3)),
         cost: 9_200,
         cost_per_kg: Number((9_200 / 820).toFixed(2)),
     });
+});
+
+test("no Day-1 weighing: no placement weight to take off, so no FCR; cost per kg still shows", () => {
+    const { current } = batchSnapshots({
+        ...base,
+        costs: [{ date: day(1), amount: 1_000 }],
+        weighings: [{ date: day(8), house_id: A, grams: 200 }],
+    });
+    expect(current!.fcr).toBeNull();
+    expect(current!.cost_per_kg).toBe(5);
 });

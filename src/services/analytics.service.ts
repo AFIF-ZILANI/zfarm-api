@@ -787,6 +787,8 @@ function performanceRow(st: BatchStatement) {
         snapshot_day: now?.day ?? null,
         feed_kg: now?.feed_kg ?? null,
         weight_kg: now?.weight_kg ?? null,
+        /** FCR's denominator: live weight less the chicks' placement weight. */
+        gain_kg: now?.gain_kg ?? null,
         /** What had been spent by then, for pooling cost per kg across batches. */
         snapshot_cost: now?.cost ?? null,
         fcr: now?.fcr ?? null,
