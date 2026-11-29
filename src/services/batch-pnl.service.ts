@@ -6,6 +6,7 @@ import { chargeRatios, landedTotal } from "@lib/purchase-charges";
 import { isNonDepleting } from "@lib/coded-stock";
 import { kgPerBaseUnit } from "@lib/unit-conversion";
 import { cycleDay } from "@lib/farm-day";
+import { fcrSnapshot } from "@lib/fcr";
 import { SharedCostService, type SharedMonth } from "@services/shared-cost.service";
 
 /**
@@ -49,8 +50,8 @@ async function statementFor(batchId: string, shared: SharedMonth[]) {
         consumed,
         direct,
         depreciation,
-        latestRecord,
-        startRecord,
+        deaths,
+        weighings,
         categories,
         expenseLabels,
         otherSales,
@@ -64,6 +65,7 @@ async function statementFor(batchId: string, shared: SharedMonth[]) {
                 due_amount: true,
                 net_weight: true,
                 birds_count: true,
+                sale_date: true,
             },
         }),
         prisma.mortalityLog.aggregate({ where: { batch_id: batchId }, _sum: { count_died: true } }),
@@ -76,6 +78,7 @@ async function statementFor(batchId: string, shared: SharedMonth[]) {
             select: {
                 item_id: true,
                 base_quantity: true,
+                date: true,
                 item: {
                     select: {
                         name: true,
@@ -95,14 +98,12 @@ async function statementFor(batchId: string, shared: SharedMonth[]) {
             where: { batch_id: batchId },
             _sum: { amount: true },
         }),
-        prisma.weightRecords.findFirst({
+        prisma.mortalityLog.findMany({ where: { batch_id: batchId }, select: { date: true, count_died: true } }),
+        // Newest first: the latest weighing, down to the placement weighing written at batch creation.
+        prisma.weightRecords.findMany({
             where: { batch_id: batchId },
             orderBy: [{ date: "desc" }, { created_at: "desc" }],
-        }),
-        // The placement weighing (written at batch creation): the earliest sample.
-        prisma.weightRecords.findFirst({
-            where: { batch_id: batchId },
-            orderBy: [{ date: "asc" }, { created_at: "asc" }],
+            select: { id: true, house_id: true, date: true, average_wt_grams: true },
         }),
         prisma.itemCategory.findMany({ select: { code: true, label: true } }),
         prisma.expenseCategoryLookup.findMany({ select: { code: true, label: true } }),
@@ -132,12 +133,14 @@ async function statementFor(batchId: string, shared: SharedMonth[]) {
     const avg = await getItemAvgCosts([...new Set(consumed.map((c) => c.item_id))]);
     let feedKg = 0;
     let feedKgKnown = true;
+    const feed: { date: Date; kg: number | null }[] = [];
     for (const c of consumed) {
         const cat = c.item.category;
         if (cat === "FEED") {
             const perKg = kgPerBaseUnit(c.item.unit, c.item.itemUnits);
             if (perKg === null) feedKgKnown = false;
             else feedKg += c.base_quantity.toNumber() * perKg;
+            feed.push({ date: c.date, kg: perKg === null ? null : c.base_quantity.toNumber() * perKg });
         }
         const cost = avg.get(c.item_id);
         if (!cost || boughtOnBatch.has(c.item_id) || isNonDepleting(cat)) continue;
@@ -183,10 +186,23 @@ async function statementFor(batchId: string, shared: SharedMonth[]) {
     const kgSold = sales.reduce((s, x) => s + x.net_weight.toNumber(), 0);
     // live birds count at their latest weighing: a running batch's kg so far
     // The placement weighing isn't a later weighing: with only that one, there is no live weight yet.
-    const latestWeight = latestRecord?.id === startRecord?.id ? null : latestRecord;
+    const latestWeight = weighings.length > 1 ? weighings[0]! : null;
     const kgProduced =
         kgSold + (latestWeight ? (latestWeight.average_wt_grams.toNumber() * live) / 1000 : 0);
-    const gainKg = kgProduced - (placed * (startRecord?.average_wt_grams.toNumber() ?? 0)) / 1000;
+    const birdsIn = new Map(batch.houseBalances.map((h) => [h.house_id, h.quantity]));
+    const fcr = fcrSnapshot({
+        starting_date: batch.starting_date,
+        placed,
+        feed,
+        deaths: deaths.map((d) => ({ date: d.date, count: d.count_died })),
+        sales: sales.map((x) => ({ date: x.sale_date, birds: x.birds_count, kg: x.net_weight.toNumber() })),
+        weighings: weighings.map((w) => ({
+            date: w.date,
+            grams: w.average_wt_grams.toNumber(),
+            birds: birdsIn.get(w.house_id) ?? 0,
+        })),
+        live,
+    });
     const totalCost = costs.plus(sharedTotal);
     const end = batch.actual_end_date ?? new Date();
 
@@ -228,10 +244,10 @@ async function statementFor(batchId: string, shared: SharedMonth[]) {
             cost_per_kg: kgProduced > 0 ? n(totalCost.dividedBy(kgProduced)) : null,
             profit_per_bird: sold > 0 ? n(net.dividedBy(sold)) : null,
             avg_price_per_kg: kgSold > 0 ? n(birdRevenue.dividedBy(kgSold)) : null,
-            fcr:
-                feedKgKnown && gainKg > 0 && feedKg > 0
-                    ? Number((feedKg / gainKg).toFixed(3))
-                    : null,
+            fcr: fcr.fcr,
+            /** The weighing day FCR is taken at; null = final (every bird gone) or no FCR. */
+            fcr_day: fcr.day,
+            fcr_feed_kg: fcr.feed_kg,
         },
         money: { received: n(D(paid._sum.amount)), due: n(due.isNegative() ? 0 : due) },
     };
