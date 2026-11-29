@@ -37,8 +37,9 @@ const points = (n: number) => `${signed(n)} ${Math.abs(n) === 1 ? "point" : "poi
 export const monthName = (d: Date): string =>
     `${new Date(Date.UTC(2000, d.getUTCMonth(), 1)).toLocaleString("en-US", { month: "long", timeZone: "UTC" })} ${d.getUTCFullYear()}`;
 
-const money = (amount: { toString(): string }) =>
-    `৳${Number(amount.toString()).toLocaleString("en-US")}`;
+/** "৳12,500.5" -- money as people read it, for messages and errors. */
+export const money = (amount: { toString(): string }) =>
+    `৳${Number(amount.toString()).toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
 
 export const taskAssigned = (t: {
     id: string;

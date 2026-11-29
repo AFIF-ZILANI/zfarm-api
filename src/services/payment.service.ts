@@ -1,4 +1,5 @@
 import prisma from "@lib/db";
+import { money } from "@lib/notification-messages";
 import { NEVER_OWED_EXPENSE_CATEGORIES } from "@lib/paid-at-create";
 import { Prisma, type SplitMove } from "../../prisma/generated/prisma/client";
 import { AppError } from "@lib/app-error";
@@ -20,12 +21,23 @@ type BillRef = Exclude<RefType, (typeof NO_BILL_REFS)[number] | "SUPPLIER_ADVANC
 
 const REF_LABEL: Record<BillRef, string> = {
     SALE: "Sale",
-    BIRD_SALE: "BirdSale",
+    BIRD_SALE: "Bird sale",
     PURCHASE: "Purchase",
     EXPENSE: "Expense",
     PAYROLL: "Payout",
     LOAN: "Loan",
     SUPPLIER_OPENING: "Supplier",
+};
+
+/** What an over-payment message calls the bill. */
+const DUE_NOUN: Record<BillRef, string> = {
+    SALE: "sale",
+    BIRD_SALE: "bird sale",
+    PURCHASE: "purchase",
+    EXPENSE: "expense",
+    PAYROLL: "payout",
+    LOAN: "loan",
+    SUPPLIER_OPENING: "old balance",
 };
 
 /** Money in or out follows from what the payment settles -- never from the client. A LOAN payment
@@ -271,10 +283,10 @@ export async function writePayment(tx: Prisma.TransactionClient, data: PaymentWr
     if (wrongSides) {
         throw AppError.badRequest(
             ref_type === "TRANSFER"
-                ? "A transfer names the account it left and a different account it went to"
+                ? "Pick the account the money left and a different account it went to"
                 : incoming
-                  ? "Money received names only the account it landed in (to_instrument_id)"
-                  : "Money paid out names only the account it left (from_instrument_id)",
+                  ? "Pick only the account the money was received into"
+                  : "Pick only the account the money was paid from",
         );
     }
     // Same rule as paid-at-create: money can't move through a deactivated account (the
@@ -285,17 +297,17 @@ export async function writePayment(tx: Prisma.TransactionClient, data: PaymentWr
             where: { id },
             select: { is_active: true, label: true },
         });
-        if (!inst) throw AppError.badRequest("The account named does not exist");
+        if (!inst) throw AppError.badRequest("That account no longer exists -- pick another one");
         if (!inst.is_active)
             throw AppError.badRequest(`${inst.label} is inactive -- pick an active account`);
     }
     if (!noBill) {
         const outstanding = await outstandingWithin(tx, ref_type, data.ref_id!);
         if (new Prisma.Decimal(data.amount).greaterThan(outstanding)) {
-            throw AppError.badRequest(
-                `Payment exceeds the outstanding balance of ${outstanding.toString()}`,
-                { fields: { amount: `Outstanding balance is ${outstanding.toString()}` } },
-            );
+            const due = outstanding.isZero()
+                ? `Nothing is left to pay on this ${DUE_NOUN[ref_type]}`
+                : `Only ${money(outstanding)} is still due on this ${DUE_NOUN[ref_type]}`;
+            throw AppError.badRequest(due, { fields: { amount: due } });
         }
     }
 

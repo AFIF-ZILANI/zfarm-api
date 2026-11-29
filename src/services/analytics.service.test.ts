@@ -6,6 +6,7 @@ import { ConsumptionService } from "./consumption.service";
 import { AnalyticsService, kgPerBaseUnit } from "./analytics.service";
 import { Prisma } from "../../prisma/generated/prisma/client";
 import { AppError } from "@lib/app-error";
+import { farmDay } from "@lib/farm-day";
 import { houseNumber, sharedWarehouseId, purgeAuditLog } from "@lib/test-fixtures";
 
 let houseId: string;
@@ -62,8 +63,9 @@ describe("AnalyticsService", () => {
                 house_id: houseId,
                 average_wt_grams: 500,
                 sample_size: 30,
-                // a later day than the start-weight record BatchService.create writes today
-                date: new Date(Date.now() + 86_400_000),
+                // a later day than the start-weight record BatchService.create writes today -- the farm's day,
+                // not UTC's, or between midnight and 6am in Dhaka both land on the same date
+                date: new Date(farmDay(new Date()).getTime() + 86_400_000),
                 measured_by_id: profileId,
                 idempotency_key: crypto.randomUUID(),
             },

@@ -178,7 +178,7 @@ describe("LoanService", () => {
                 from_instrument_id: account,
                 handled_by_id: profileId,
             }),
-        ).rejects.toThrow(/outstanding balance of 3750/);
+        ).rejects.toThrow(/Only ৳3,750 is still due on this loan/);
     });
 
     test("a loan can be removed until an installment is paid", async () => {
