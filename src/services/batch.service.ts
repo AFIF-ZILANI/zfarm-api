@@ -12,6 +12,8 @@ import type {
 } from "@validators/batch.validator";
 import { markEmptiedHousesCleaning } from "@lib/house-turnaround";
 import { farmDay } from "@lib/farm-day";
+import { assetBook } from "@lib/asset-book";
+import { nextCharge } from "@lib/asset-charge";
 import { getSettlementDays } from "@services/farm-settings.service";
 
 const include = { houseBalances: { include: { house: true } } } as const;
@@ -265,30 +267,67 @@ export const BatchService = {
 };
 
 /**
- * Charge equipment depreciation to a batch whose books are closing. An Asset has no direct link to a
- * Batch, but Consumption does (batch_id + stock_unit_id together), so "which assets did this batch use"
- * is "which Assets' StockUnits appear in this batch's Consumption rows." For each ACTIVE one, amount =
- * purchase_cost / useful_life_batches (inventory-tracking-design.md), upserted so a retry never
- * double-charges.
+ * Charge equipment depreciation to a batch whose books are closing. No usage scan is needed:
+ *  - house equipment: every ACTIVE asset whose unit sits in a house this batch used, share 1;
+ *  - farm-wide (generator, pump): every ACTIVE farm-wide asset, split across the batches running
+ *    when this one ended, share 1/n.
+ * Only assets bought by the batch's end. The amount comes from the asset's history (lib/asset-charge),
+ * so a paid-off asset charges nothing and a life change re-spreads what's left. Upserted with
+ * update:{} so a retry never double-charges, and a closed batch's row is never rewritten.
+ * ponytail: location is read when the books close, so a mid-batch move between houses isn't followed.
  */
 async function chargeDepreciation(tx: Prisma.TransactionClient, id: string) {
-    const usedStockUnits = await tx.consumption.findMany({
-        where: { batch_id: id, stock_unit_id: { not: null } },
-        select: { stock_unit_id: true },
-        distinct: ["stock_unit_id"],
+    const batch = await tx.batches.findUniqueOrThrow({ where: { id }, select: { actual_end_date: true } });
+    const end = batch.actual_end_date ?? new Date();
+
+    const placements = await tx.batchHouseAllocation.findMany({
+        where: { batch_id: id, to_house_id: { not: null } },
+        select: { to_house_id: true },
+        distinct: ["to_house_id"],
     });
-    const stockUnitIds = usedStockUnits
-        .map((c) => c.stock_unit_id)
-        .filter((v): v is string => v !== null);
-    if (stockUnitIds.length === 0) return;
-    const assets = await tx.asset.findMany({
-        where: { stock_unit_id: { in: stockUnitIds }, status: "ACTIVE" },
+    const houses = placements.map((p) => p.to_house_id).filter((v): v is string => v !== null);
+
+    const candidates = await tx.asset.findMany({
+        where: { status: "ACTIVE", purchase_date: { lte: end } },
+        include: {
+            stock_unit: {
+                select: { houseAllocations: { orderBy: { occurred_at: "desc" }, take: 1, select: { house_id: true } } },
+            },
+        },
     });
-    for (const asset of assets) {
-        const amount = new Prisma.Decimal(asset.purchase_cost).dividedBy(asset.useful_life_batches);
+    const inBatchHouse = (a: (typeof candidates)[number]) => {
+        const here = a.stock_unit.houseAllocations[0]?.house_id;
+        return here != null && houses.includes(here);
+    };
+    const farmWide = candidates.filter((a) => a.farm_wide);
+    const houseAssets = candidates.filter((a) => !a.farm_wide && inBatchHouse(a));
+    if (farmWide.length === 0 && houseAssets.length === 0) return;
+
+    let farmShare = new Prisma.Decimal(1);
+    if (farmWide.length > 0) {
+        const running = await tx.batches.count({
+            where: { starting_date: { lte: end }, OR: [{ actual_end_date: null }, { actual_end_date: { gte: end } }] },
+        });
+        farmShare = new Prisma.Decimal(1).dividedBy(Math.max(running, 1)).toDecimalPlaces(4);
+    }
+
+    const charges = [
+        ...houseAssets.map((a) => ({ asset: a, share: new Prisma.Decimal(1) })),
+        ...farmWide.map((a) => ({ asset: a, share: farmShare })),
+    ];
+    for (const { asset, share } of charges) {
+        const book = await assetBook(tx, asset);
+        const amount = nextCharge({
+            cost: asset.purchase_cost,
+            life: asset.useful_life_batches,
+            charged: book.charged,
+            used: book.used,
+            share,
+        });
+        if (amount.isZero()) continue;
         await tx.assetDepreciation.upsert({
             where: { asset_id_batch_id: { asset_id: asset.id, batch_id: id } },
-            create: { asset_id: asset.id, batch_id: id, amount },
+            create: { asset_id: asset.id, batch_id: id, amount, share },
             update: {},
         });
     }
