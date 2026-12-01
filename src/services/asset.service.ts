@@ -3,7 +3,7 @@ import { AppError } from "@lib/app-error";
 import { handlePrismaWriteError } from "@lib/prisma-errors";
 import { toSkipTake, buildMeta } from "@lib/pagination";
 import type { CreateAssetInput, ListAssetsQuery, UpdateAssetInput } from "@validators/asset.validator";
-import { assetBook, writeOffAsset } from "@lib/asset-book";
+import { assetBook, bookFigures, writeOffAsset } from "@lib/asset-book";
 
 export const AssetService = {
     async getAll(query: ListAssetsQuery) {
@@ -17,7 +17,7 @@ export const AssetService = {
             }),
             prisma.asset.count({ where }),
         ]);
-        return { assets, meta: buildMeta(total, query) };
+        return { assets: assets.map((a) => ({ ...a, book: bookFigures(a) })), meta: buildMeta(total, query) };
     },
 
     async getById(id: string) {
@@ -29,7 +29,7 @@ export const AssetService = {
             },
         });
         if (!asset) throw AppError.notFound("Asset");
-        return asset;
+        return { ...asset, book: bookFigures(asset) };
     },
 
     async create(data: CreateAssetInput) {

@@ -26,7 +26,8 @@ import type {
 
 // Latest allocation = current location. Included on reads so callers still get "where is it".
 const withRelations = {
-    purchase_item: { include: { item: true } },
+    // purchase date prefills the asset form (web asset-create-dialog)
+    purchase_item: { include: { item: true, purchase: { select: { purchase_date: true } } } },
     houseAllocations: {
         orderBy: { occurred_at: "desc" as const },
         take: 1,

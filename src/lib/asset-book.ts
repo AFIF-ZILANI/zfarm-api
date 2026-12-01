@@ -1,7 +1,7 @@
 import { Prisma } from "../../prisma/generated/prisma/client";
 
 type Tx = Prisma.TransactionClient;
-const D = (v: Prisma.Decimal | null | undefined) => new Prisma.Decimal(v ?? 0);
+const D = (v: Prisma.Decimal | number | null | undefined) => new Prisma.Decimal(v ?? 0);
 
 /** An asset's running totals: cost charged to batches so far, batches used (sum of shares), cost left. */
 export async function assetBook(tx: Tx, asset: { id: string; purchase_cost: Prisma.Decimal }) {
@@ -39,4 +39,17 @@ export async function writeOffAsset(tx: Tx, assetId: string, actorId: string) {
         });
     }
     await tx.asset.update({ where: { id: assetId }, data: { status: "DISPOSED" } });
+}
+
+/** The figures the web shows, from rows already loaded (no query per asset). Money at 2 dp, batches trimmed. */
+export function bookFigures(asset: { purchase_cost: Prisma.Decimal; depreciations: { amount: Prisma.Decimal; share: Prisma.Decimal }[] }) {
+    const charged = asset.depreciations.reduce((t, d) => t.plus(d.amount), D(0));
+    const used = asset.depreciations.reduce((t, d) => t.plus(d.share), D(0));
+    const remaining = Prisma.Decimal.max(D(asset.purchase_cost).minus(charged), 0);
+    return {
+        charged: charged.toFixed(2),
+        remaining: remaining.toFixed(2),
+        used: used.toDecimalPlaces(2).toString(),
+        paid_off: remaining.isZero(),
+    };
 }

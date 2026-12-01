@@ -140,4 +140,28 @@ describe("Asset lifecycle", () => {
             expect((await AssetService.setStatus(a.id, "ACTIVE", actorId)).status).toBe("ACTIVE");
         });
     });
+
+    describe("book figures", () => {
+        test("getById returns book figures", async () => {
+            const a = await mkAsset();
+            await charge(a.id, 1);
+            const found = await AssetService.getById(a.id);
+            expect(found.book).toEqual({ charged: "500.00", remaining: "9500.00", used: "1", paid_off: false });
+        });
+
+        test("getAll returns the same figures and flags a paid-off asset", async () => {
+            const a = await mkAsset();
+            await charge(a.id, 20);
+            const { assets } = await AssetService.getAll({ page: 1, limit: 200 });
+            const row = assets.find((x) => x.id === a.id);
+            expect(row?.book).toEqual({ charged: "10000.00", remaining: "0.00", used: "20", paid_off: true });
+        });
+
+        test("a stock unit read carries its purchase date for the asset form", async () => {
+            const f = await boundStockUnit(actorId);
+            fixtures.push(f);
+            const unit = await StockUnitService.getById(f.unitId);
+            expect(unit.purchase_item?.purchase?.purchase_date).toBeInstanceOf(Date);
+        });
+    });
 });
