@@ -5,6 +5,7 @@ import { FinanceService } from "./finance.service";
 import { PaymentInstrumentService } from "./payment-instrument.service";
 import { PaymentService } from "./payment.service";
 import { PurchaseService } from "./purchase.service";
+import { AppError } from "@lib/app-error";
 import { SupplierPaymentService } from "./supplier-payment.service";
 import { SupplierStatementService } from "./supplier-statement.service";
 import { createPurchaseSchema } from "@validators/purchase.validator";
@@ -85,6 +86,19 @@ afterAll(async () => {
 });
 
 describe("a new bill uses the advance", () => {
+    test("with no supplier the bill is paid in full, since nobody could be owed", async () => {
+        const msg = async (p: Promise<unknown>) => p.then(() => "saved", (e: AppError) => e.message);
+        expect(await msg(buy(500, { no_supplier: true }))).toBe(
+            "No supplier picked, so pay it in full now. Pick the supplier to leave some due",
+        );
+        expect(
+            await msg(buy(500, { no_supplier: true, paid_amount: 200, paid_from_instrument_id: account })),
+        ).toContain("pay it in full");
+        const paid = await buy(500, { no_supplier: true, paid_amount: 500, paid_from_instrument_id: account });
+        expect([paid.supplier_id, paid.total_amount.toString()]).toEqual([null, "500"]);
+        // No supplier, so cleanSuppliers won't find it: take it out here.
+        await PurchaseService.remove(paid.id, profileId);
+    });
     test("a purchase entered through the API may have no supplier (a shop or market buy)", () => {
         expect(createPurchaseSchema.safeParse(body()).success).toBe(true);
         expect(createPurchaseSchema.safeParse(body({ supplier_id: "" })).success).toBe(false);

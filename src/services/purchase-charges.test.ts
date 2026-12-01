@@ -3,6 +3,7 @@ import prisma from "@lib/db";
 import { PurchaseService } from "./purchase.service";
 import { getItemAvgCosts } from "@lib/stock-value";
 import { sharedInstrumentId, purgeAuditLog } from "@lib/test-fixtures";
+import { makeSupplier } from "@lib/supplier-test-fixtures";
 
 // Landed cost: transport/labour on a purchase are split over its lines by value and costed with the stock.
 describe("purchase charges (landed cost)", () => {
@@ -11,8 +12,10 @@ describe("purchase charges (landed cost)", () => {
     let warehouseId: string;
     let instrumentId: string;
     let purchaseId: string;
+    let supplierId: string;
 
     beforeAll(async () => {
+        supplierId = await makeSupplier();
         for (const name of ["Feed", "Mix"]) {
             const item = await prisma.item.create({
                 data: {
@@ -51,6 +54,8 @@ describe("purchase charges (landed cost)", () => {
         await prisma.stockLedger.deleteMany({ where: { item_id: { in: itemIds } } });
         await prisma.purchaseItem.deleteMany({ where: { purchase_id: purchaseId } });
         await prisma.purchase.deleteMany({ where: { id: purchaseId } });
+        const { profile_id } = await prisma.suppliers.delete({ where: { id: supplierId } });
+        await prisma.profiles.delete({ where: { id: profile_id } });
         await prisma.item.deleteMany({ where: { id: { in: itemIds } } });
         await prisma.warehouses.delete({ where: { id: warehouseId } });
         await purgeAuditLog({ where: { changed_by_id: profileId } });
@@ -59,6 +64,7 @@ describe("purchase charges (landed cost)", () => {
 
     test("charges recorded with the purchase are split by value into each item's cost", async () => {
         const purchase = await PurchaseService.create({
+            supplier_id: supplierId,
             warehouse_id: warehouseId,
             purchase_date: new Date(),
             paid_amount: 0,

@@ -125,6 +125,7 @@ describe("PurchaseService", () => {
         });
         try {
             const purchase = await PurchaseService.create({
+                supplier_id: supplierId,
                 warehouse_id: warehouseId,
                 purchase_date: new Date(),
                 paid_amount: 0,
@@ -145,6 +146,7 @@ describe("PurchaseService", () => {
     test("paid_amount exceeding total throws bad-request", async () => {
         await expect(
             PurchaseService.create({
+                supplier_id: supplierId,
                 warehouse_id: warehouseId,
                 purchase_date: new Date(),
                 paid_amount: 10000,
@@ -157,6 +159,7 @@ describe("PurchaseService", () => {
     test("paying the cents-rounded total in full is accepted", async () => {
         // 1.005 x 1 = 1.005 exact; the column (and the client) hold 1.01.
         const purchase = await PurchaseService.create({
+            supplier_id: supplierId,
             warehouse_id: warehouseId,
             purchase_date: new Date(),
             paid_amount: 1.01,
@@ -171,6 +174,7 @@ describe("PurchaseService", () => {
     test("create with a nonexistent item_id throws bad-request, not a raw 500", async () => {
         await expect(
             PurchaseService.create({
+                supplier_id: supplierId,
                 warehouse_id: warehouseId,
                 purchase_date: new Date(),
                 paid_amount: 0,
@@ -195,6 +199,7 @@ describe("PurchaseService", () => {
 
     test("real PurchaseItem lets StockUnit.bind succeed end to end", async () => {
         const purchase = await PurchaseService.create({
+            supplier_id: supplierId,
             warehouse_id: warehouseId,
             purchase_date: new Date(),
             paid_amount: 0,
@@ -216,6 +221,7 @@ describe("PurchaseService", () => {
 
     test("PurchaseItemService lists lots filtered by item_id", async () => {
         const purchase = await PurchaseService.create({
+            supplier_id: supplierId,
             warehouse_id: warehouseId,
             purchase_date: new Date(),
             paid_amount: 0,
@@ -295,6 +301,7 @@ describe("PurchaseService", () => {
         createdItemUnitIds.push(itemUnit.id);
 
         const purchase = await PurchaseService.create({
+            supplier_id: supplierId,
             warehouse_id: warehouseId,
             purchase_date: new Date(),
             paid_amount: 0,
@@ -318,6 +325,7 @@ describe("PurchaseService", () => {
 
     test("the user's own example: 1010 gross, 10 flat discount, paid in full nets to 1000 due", async () => {
         const purchase = await PurchaseService.create({
+            supplier_id: supplierId,
             warehouse_id: warehouseId,
             purchase_date: new Date(),
             paid_amount: 1000,
@@ -338,6 +346,7 @@ describe("PurchaseService", () => {
 
     test("per-line PERCENT discount nets the line total, and feeds the purchase subtotal", async () => {
         const purchase = await PurchaseService.create({
+            supplier_id: supplierId,
             warehouse_id: warehouseId,
             purchase_date: new Date(),
             paid_amount: 0,
@@ -362,6 +371,7 @@ describe("PurchaseService", () => {
 
     test("line and global discounts stack: line discount nets the line, global discount nets the subtotal", async () => {
         const purchase = await PurchaseService.create({
+            supplier_id: supplierId,
             warehouse_id: warehouseId,
             purchase_date: new Date(),
             paid_amount: 0,
@@ -389,6 +399,7 @@ describe("PurchaseService", () => {
     test("a flat discount larger than the amount it discounts throws bad-request", async () => {
         await expect(
             PurchaseService.create({
+                supplier_id: supplierId,
                 warehouse_id: warehouseId,
                 purchase_date: new Date(),
                 paid_amount: 0,
@@ -410,6 +421,7 @@ describe("PurchaseService", () => {
     test("a percent discount over 100 throws bad-request", async () => {
         await expect(
             PurchaseService.create({
+                supplier_id: supplierId,
                 warehouse_id: warehouseId,
                 purchase_date: new Date(),
                 paid_amount: 0,
@@ -433,6 +445,7 @@ describe("PurchaseService", () => {
 
         await expect(
             PurchaseService.create({
+                supplier_id: supplierId,
                 warehouse_id: warehouseId,
                 purchase_date: new Date(),
                 paid_amount: 0,
@@ -467,6 +480,7 @@ describe("PurchaseService", () => {
         });
 
         const purchase = await PurchaseService.create({
+            supplier_id: supplierId,
             warehouse_id: warehouse.id,
             purchase_date: new Date(),
             recorded_by_id: profileId,
@@ -499,6 +513,7 @@ describe("PurchaseService", () => {
             const instrumentId = await sharedInstrumentId();
             const warehouse = await prisma.warehouses.create({ data: { name: `Remove WH ${crypto.randomUUID()}` } });
             const purchase = await PurchaseService.create({
+                supplier_id: supplierId,
                 warehouse_id: warehouse.id,
                 purchase_date: new Date(),
                 paid_amount: 60,
@@ -534,6 +549,7 @@ describe("PurchaseService", () => {
         test("is refused once its stock has been used or moved", async () => {
             const warehouse = await prisma.warehouses.create({ data: { name: `Remove WH ${crypto.randomUUID()}` } });
             const purchase = await PurchaseService.create({
+                supplier_id: supplierId,
                 warehouse_id: warehouse.id,
                 purchase_date: new Date(),
                 paid_amount: 0,
@@ -564,6 +580,7 @@ describe("PurchaseService", () => {
 
         test("is refused while QR-coded units are bound to it", async () => {
             const purchase = await PurchaseService.create({
+                supplier_id: supplierId,
                 warehouse_id: warehouseId,
                 purchase_date: new Date(),
                 paid_amount: 0,
@@ -597,6 +614,7 @@ describe("PurchaseService", () => {
         createdItemIds.push(litter.id);
 
         const attempt = PurchaseService.create({
+            supplier_id: supplierId,
             warehouse_id: warehouseId,
             purchase_date: new Date(),
             paid_amount: 0,

@@ -96,6 +96,12 @@ export const PurchaseService = {
         if (total_amount.minus(paid_amount).isNegative()) {
             throw AppError.badRequest("paid_amount cannot exceed the purchase total");
         }
+        // A shop or market buy has nobody to owe, so it's settled on the spot.
+        if (data.supplier_id === undefined && paid_amount.lessThan(total_amount))
+            throw AppError.badRequest(
+                "No supplier picked, so pay it in full now. Pick the supplier to leave some due",
+                { fields: { paid_amount: "Pay it in full, or pick the supplier" } },
+            );
         const use_advance = new Prisma.Decimal(data.use_advance ?? 0);
         if (use_advance.greaterThan(0)) {
             if (data.supplier_id === undefined)

@@ -1,6 +1,7 @@
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
 import prisma from "@lib/db";
 import { houseNumber, sharedWarehouseId, seedStock, purgeAuditLog } from "@lib/test-fixtures";
+import { makeSupplier } from "@lib/supplier-test-fixtures";
 import { createPaymentSchema } from "@validators/payment.validator";
 import { SaleService } from "./sale.service";
 import { PurchaseService } from "./purchase.service";
@@ -18,6 +19,7 @@ let itemId: string;
 let houseId: string;
 let batchId: string;
 let warehouseId: string;
+let supplierId: string;
 const saleIds: string[] = [];
 const purchaseIds: string[] = [];
 
@@ -36,6 +38,7 @@ const sale = (over: Record<string, unknown> = {}) =>
 
 describe("paid when recorded", () => {
     beforeAll(async () => {
+        supplierId = await makeSupplier();
         profileId = (
             await prisma.profiles.create({
                 data: {
@@ -96,6 +99,8 @@ describe("paid when recorded", () => {
         await prisma.stockLedger.deleteMany({ where: { item_id: itemId } });
         await prisma.purchaseItem.deleteMany({ where: { purchase_id: { in: purchaseIds } } });
         await prisma.purchase.deleteMany({ where: { id: { in: purchaseIds } } });
+        const { profile_id } = await prisma.suppliers.delete({ where: { id: supplierId } });
+        await prisma.profiles.delete({ where: { id: profile_id } });
         await prisma.batchHouseBalance.deleteMany({ where: { batch_id: batchId } });
         await prisma.weightRecords.deleteMany({ where: { batch_id: batchId } }); // the Day-1 start weight
         await prisma.batches.deleteMany({ where: { id: batchId } });
@@ -123,6 +128,7 @@ describe("paid when recorded", () => {
         expect((await balance()) - before).toBe(40); // money in
 
         const p = await PurchaseService.create({
+            supplier_id: supplierId,
             warehouse_id: warehouseId,
             purchase_date: new Date(),
             paid_amount: 25,
