@@ -42,8 +42,9 @@ export const addPurchaseChargeSchema = z
 
 export const createPurchaseSchema = z
     .object({
-        // Every bill is somebody's, or it reaches no supplier's statement.
-        supplier_id: z.string({ error: "Select the supplier" }).uuid("Select the supplier"),
+        // Left out for a shop or market buy: the bill is still paid like any other, it just reaches
+        // no supplier's statement.
+        supplier_id: z.string().uuid("Select the supplier, or leave it empty").optional(),
         // How much of the advance this supplier holds settles the bill (optional, not .default(0): a
         // default makes it required for in-process callers).
         use_advance: z.coerce
@@ -85,11 +86,7 @@ export const completePurchaseItemSchema = z.object({
     unit_count: z.number().int().min(1).max(10000),
 });
 
-/** In-process callers may leave the supplier out (older purchases had none); the API can't. */
-export type CreatePurchaseInput = Omit<z.infer<typeof createPurchaseSchema>, "supplier_id"> & {
-    supplier_id?: string | undefined;
-    recorded_by_id: string;
-};
+export type CreatePurchaseInput = z.infer<typeof createPurchaseSchema> & { recorded_by_id: string };
 export type PurchaseChargeInput = z.infer<typeof purchaseChargeInput>;
 export type AddPurchaseChargeInput = z.infer<typeof addPurchaseChargeSchema> & {
     recorded_by_id: string;

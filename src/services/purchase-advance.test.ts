@@ -85,8 +85,9 @@ afterAll(async () => {
 });
 
 describe("a new bill uses the advance", () => {
-    test("a purchase entered through the API names its supplier", () => {
-        expect(createPurchaseSchema.safeParse(body()).success).toBe(false);
+    test("a purchase entered through the API may have no supplier (a shop or market buy)", () => {
+        expect(createPurchaseSchema.safeParse(body()).success).toBe(true);
+        expect(createPurchaseSchema.safeParse(body({ supplier_id: "" })).success).toBe(false);
         expect(
             createPurchaseSchema.safeParse(body({ supplier_id: crypto.randomUUID() })).success,
         ).toBe(true);

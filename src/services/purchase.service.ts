@@ -99,7 +99,9 @@ export const PurchaseService = {
         const use_advance = new Prisma.Decimal(data.use_advance ?? 0);
         if (use_advance.greaterThan(0)) {
             if (data.supplier_id === undefined)
-                throw AppError.badRequest("An advance belongs to a supplier -- name one");
+                throw AppError.badRequest("An advance belongs to a supplier. Pick the supplier first", {
+                    fields: { use_advance: "Pick the supplier first" },
+                });
             if (paid_amount.plus(use_advance).greaterThan(total_amount))
                 throw AppError.badRequest("Paid now and the advance used are more than the total", {
                     fields: { use_advance: "More than the total" },
