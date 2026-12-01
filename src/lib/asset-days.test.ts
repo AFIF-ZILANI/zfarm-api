@@ -1,9 +1,11 @@
 import { describe, test, expect } from "bun:test";
-import { batchShares, unoccupiedDays, type Arrival, type Span, type Move } from "./asset-days";
+import { batchShares, idleDays as idle, GAP_TO_NEXT_BATCH, type Arrival, type Span, type Move } from "./asset-days";
 
 const sum = (m: Map<number, number>) => Math.round([...m.values()].reduce((a, b) => a + b, 0) * 10_000) / 10_000;
 const batchDays = (i: Parameters<typeof batchShares>[0]) => sum(batchShares(i));
-const idleDays = (i: Parameters<typeof unoccupiedDays>[0]) => unoccupiedDays(i).length;
+// Far enough in the future that every gap is settled.
+const LATER = 1000;
+const idleDays = (i: Omit<Parameters<typeof idle>[0], "today">) => idle({ ...i, today: LATER }).days.length;
 
 // Days are farm-day numbers (1, 2, 3...). Spans: when each batch ran. Arrivals: which batch moved into
 // which house on which day. Moves: where the equipment's QR unit sat from which day.
@@ -58,18 +60,73 @@ describe("batchDays: farm-wide", () => {
 });
 
 describe("idleDays", () => {
-    test("house equipment: days its house had no batch, or it sat in the warehouse", () => {
-        // brooder: A 1-19, B 20-60, nobody 61-80 (C lives elsewhere)
+    test("house equipment: an empty house no batch comes back to is idle once the gap is settled", () => {
+        // brooder: A 1-19, B 20-60, nobody after (C lives elsewhere)
         expect(idleDays({ from: 1, to: 80, farmWide: false, moves: inBrooder, arrivals, spans })).toBe(20);
     });
 
-    test("farm-wide: days no batch was running", () => {
-        // A 1-30, B 20-60, C 70-: nobody on 61-69
-        expect(idleDays({ from: 1, to: 80, farmWide: true, moves: [], arrivals, spans })).toBe(9);
+    test("an empty spell still open (under 30 days old) waits: the next batch may claim it", () => {
+        const r = idle({ from: 1, to: 80, farmWide: false, moves: inBrooder, arrivals, spans, today: 80 });
+        expect(r.days).toEqual([]);
+        expect(r.settledThrough).toBe(60); // day 61 onward is still pending
+    });
+
+    test("farm-wide: days no batch ran go to the batch that starts next, so none are idle", () => {
+        // A 1-30, B 20-60, C starts 70: the gap 61-69 is C's
+        expect(idleDays({ from: 1, to: 80, farmWide: true, moves: [], arrivals, spans })).toBe(0);
     });
 
     test("an empty window has no idle days", () => {
         expect(idleDays({ from: 10, to: 9, farmWide: true, moves: [], arrivals, spans })).toBe(0);
+    });
+
+    test("days in the warehouse are idle straight away", () => {
+        const moves: Move[] = [{ day: 1, house: null }];
+        const r = idle({ from: 1, to: 5, farmWide: false, moves, arrivals, spans, today: 5 });
+        expect(r.days).toEqual([1, 2, 3, 4, 5]);
+        expect(r.settledThrough).toBe(5);
+    });
+});
+
+describe("the empty days before a batch arrives are that batch's (up to 30)", () => {
+    // House H: X runs 1-10, then it stands empty until Y moves in.
+    const gapSpans = (yStart: number) =>
+        new Map<string, Span>([
+            ["X", { start: 1, end: 10 }],
+            ["Y", { start: yStart, end: yStart + 19 }],
+        ]);
+    const gapArrivals = (yStart: number): Arrival[] => [
+        { batch: "X", house: "H", day: 1, at: 1 },
+        { batch: "Y", house: "H", day: yStart, at: 2 },
+    ];
+    const inH: Move[] = [{ day: 1, house: "H" }];
+
+    test("a 10-day cleaning gap goes to the batch that moves in", () => {
+        const s = gapSpans(21);
+        const a = gapArrivals(21);
+        expect(batchDays({ batch: "Y", from: 21 - GAP_TO_NEXT_BATCH, to: 40, farmWide: false, moves: inH, arrivals: a, spans: s })).toBe(30); // 10 + 20
+        expect(idleDays({ from: 1, to: 40, farmWide: false, moves: inH, arrivals: a, spans: s })).toBe(0);
+    });
+
+    test("a long closure: the last 30 days go to the next batch, older days are idle", () => {
+        const s = gapSpans(61); // empty 11-60
+        const a = gapArrivals(61);
+        expect(batchDays({ batch: "Y", from: 61 - GAP_TO_NEXT_BATCH, to: 80, farmWide: false, moves: inH, arrivals: a, spans: s })).toBe(50); // 31-60 + 61-80
+        expect(idleDays({ from: 1, to: 80, farmWide: false, moves: inH, arrivals: a, spans: s })).toBe(20); // 11-30
+    });
+
+    test("the previous batch doesn't pay for the gap", () => {
+        const s = gapSpans(21);
+        const a = gapArrivals(21);
+        expect(batchDays({ batch: "X", from: 1, to: 10, farmWide: false, moves: inH, arrivals: a, spans: s })).toBe(10);
+    });
+
+    test("equipment taken out during the gap: its empty days before that are idle, not the next batch's", () => {
+        const s = gapSpans(21);
+        const a = gapArrivals(21);
+        const moves: Move[] = [{ day: 1, house: "H" }, { day: 15, house: null }, { day: 21, house: "H" }];
+        expect(idleDays({ from: 1, to: 40, farmWide: false, moves, arrivals: a, spans: s })).toBe(10); // 11-14 + 15-20
+        expect(batchDays({ batch: "Y", from: 1, to: 40, farmWide: false, moves, arrivals: a, spans: s })).toBe(20);
     });
 
     test("a day already paid isn't paid again (same-day turnover, a day posted idle earlier)", () => {
