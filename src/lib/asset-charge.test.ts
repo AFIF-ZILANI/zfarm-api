@@ -42,4 +42,22 @@ describe("nextCharge", () => {
     test("used past the life (farm-wide rounding) charges what is left", () => {
         expect(nextCharge({ ...base, charged: D(9990), used: D(20.5) }).toString()).toBe("10");
     });
+
+    test("a farm-wide share in its last fraction of life sweeps the remainder", () => {
+        expect(nextCharge({ ...base, charged: D(9750), used: D(19.5), share: D(0.5) }).toString()).toBe("250");
+    });
+
+    test("farm-wide thirds pay off exactly, in about life / share charges", () => {
+        let charged = D(0);
+        let used = D(0);
+        let n = 0;
+        while (charged.lt(10000) && n < 100) {
+            const share = D(0.3333);
+            charged = charged.plus(nextCharge({ ...base, charged, used, share }));
+            used = used.plus(share);
+            n++;
+        }
+        expect(charged.toFixed(2)).toBe("10000.00");
+        expect(n).toBeLessThanOrEqual(61);
+    });
 });

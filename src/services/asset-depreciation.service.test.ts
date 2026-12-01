@@ -223,4 +223,53 @@ describe("AssetDepreciation trigger (batch close)", () => {
         await expect(closeBatch(batch)).rejects.toMatchObject({ status: 409 });
         expect(await prisma.assetDepreciation.count({ where: { asset_id: assetId } })).toBe(1);
     });
+
+    test("a SOLD batch is charged by where the equipment was when it sold, not when its books close", async () => {
+        const house = await mkHouse();
+        const { assetId, unitId } = await mkAsset({ houseId: house });
+        const batch = await mkBatch(house);
+        await BatchService.close(batch, { status: "SOLD", force: true, recorded_by_id: profileId });
+        // Moved out during the settlement window, before the books close.
+        await StockUnitService.relocate(unitId, null, crypto.randomUUID());
+        await BatchService.finalize(batch, profileId);
+        expect((await rowFor(assetId, batch))?.amount.toNumber()).toBe(500);
+    });
+
+    test("equipment moved in after the sale isn't charged to the sold batch", async () => {
+        const house = await mkHouse();
+        const { assetId, unitId } = await mkAsset({ houseId: await mkHouse() });
+        const batch = await mkBatch(house);
+        await BatchService.close(batch, { status: "SOLD", force: true, recorded_by_id: profileId });
+        await StockUnitService.relocate(unitId, house, crypto.randomUUID());
+        await BatchService.finalize(batch, profileId);
+        expect(await rowFor(assetId, batch)).toBeNull();
+    });
+
+    test("an asset whose QR unit is already disposed charges nothing", async () => {
+        const house = await mkHouse();
+        const { assetId, unitId } = await mkAsset({ houseId: house });
+        await prisma.stockUnit.update({ where: { id: unitId }, data: { status: "DISPOSED" } }); // a pre-release disposal
+        const batch = await mkBatch(house);
+        await closeBatch(batch);
+        expect(await rowFor(assetId, batch)).toBeNull();
+    });
+
+    test("two batches closing at once never charge more than the cost", async () => {
+        const houseA = await mkHouse();
+        const houseB = await mkHouse();
+        const { assetId, unitId } = await mkAsset({ houseId: houseA });
+        const old = await mkBatch(await mkHouse());
+        await closeBatch(old);
+        await prisma.assetDepreciation.create({ data: { asset_id: assetId, batch_id: old, amount: 9500, share: 19 } });
+        const a = await mkBatch(houseA);
+        // b used house A too (it passed through), so both batches owe the asset its last share.
+        const b = await mkBatch(houseB);
+        await prisma.batchHouseAllocation.create({
+            data: { batch_id: b, to_house_id: houseA, quantity: 1, reason: "ADJUSTMENT", recorded_by_id: profileId, idempotency_key: crypto.randomUUID() },
+        });
+        void unitId;
+        await Promise.all([closeBatch(a), closeBatch(b)]);
+        const total = await prisma.assetDepreciation.aggregate({ where: { asset_id: assetId }, _sum: { amount: true } });
+        expect(total._sum.amount?.toNumber()).toBe(10000);
+    });
 });

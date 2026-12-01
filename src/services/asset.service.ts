@@ -4,6 +4,8 @@ import { handlePrismaWriteError } from "@lib/prisma-errors";
 import { toSkipTake, buildMeta } from "@lib/pagination";
 import type { CreateAssetInput, ListAssetsQuery, UpdateAssetInput } from "@validators/asset.validator";
 import { assetBook, bookFigures, writeOffAsset } from "@lib/asset-book";
+import { disposeUnitTx } from "@services/stock-unit.service";
+import type { Prisma } from "../../prisma/generated/prisma/client";
 
 // Where the equipment sits now = its unit's latest move (null house = back in the warehouse).
 const whereNow = {
@@ -19,6 +21,14 @@ const whereNow = {
         },
     },
 };
+
+/** The asset row, locked for this transaction (status changes and charges serialise on it). */
+async function lockAsset(tx: Prisma.TransactionClient, id: string) {
+    await tx.$queryRaw`SELECT id FROM "Asset" WHERE id = ${id} FOR UPDATE`;
+    const asset = await tx.asset.findUnique({ where: { id } });
+    if (!asset) throw AppError.notFound("Asset");
+    return asset;
+}
 
 type WithUnit = { stock_unit: { houseAllocations: { house: { id: string; name: string } | null }[] } };
 const houseOf = (a: WithUnit) => a.stock_unit.houseAllocations[0]?.house ?? null;
@@ -80,8 +90,7 @@ export const AssetService = {
      */
     async update(id: string, data: UpdateAssetInput) {
         return prisma.$transaction(async (tx) => {
-            const asset = await tx.asset.findUnique({ where: { id } });
-            if (!asset) throw AppError.notFound("Asset");
+            const asset = await lockAsset(tx, id);
             if (asset.status === "DISPOSED") throw AppError.conflict("A disposed asset can't be changed.");
             if (data.useful_life_batches !== undefined) {
                 const { used } = await assetBook(tx, asset);
@@ -126,16 +135,18 @@ export const AssetService = {
     },
 
     /**
-     * RETIRED pauses charging and can be undone. DISPOSED is final and writes the unpaid cost off to
-     * Finance (writeOffAsset).
+     * RETIRED pauses charging and can be undone. DISPOSED is final: the unpaid cost is written off to
+     * Finance (writeOffAsset) and the QR unit is disposed with it. The row is locked first, so a retire
+     * racing a dispose can't overwrite DISPOSED.
      */
     async setStatus(id: string, status: "ACTIVE" | "RETIRED" | "DISPOSED", actorId: string) {
         return prisma.$transaction(async (tx) => {
-            const asset = await tx.asset.findUnique({ where: { id } });
-            if (!asset) throw AppError.notFound("Asset");
+            const asset = await lockAsset(tx, id);
             if (asset.status === "DISPOSED") throw AppError.conflict("This asset is already disposed. Disposal is final.");
             if (status === "DISPOSED") {
                 await writeOffAsset(tx, id, actorId);
+                const unit = await tx.stockUnit.findUnique({ where: { id: asset.stock_unit_id }, select: { status: true } });
+                if (unit && unit.status !== "DISPOSED" && unit.status !== "SOLD") await disposeUnitTx(tx, asset.stock_unit_id);
                 return tx.asset.findUniqueOrThrow({ where: { id } });
             }
             return tx.asset.update({ where: { id }, data: { status } });

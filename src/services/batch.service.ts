@@ -274,7 +274,8 @@ export const BatchService = {
  * Only assets bought by the batch's end. The amount comes from the asset's history (lib/asset-charge),
  * so a paid-off asset charges nothing and a life change re-spreads what's left. Upserted with
  * update:{} so a retry never double-charges, and a closed batch's row is never rewritten.
- * ponytail: location is read when the books close, so a mid-batch move between houses isn't followed.
+ * Location = the unit's house as of the batch's end, so a SOLD batch's settlement window doesn't move it.
+ * ponytail: a move between houses during the batch isn't followed, only where it stood at the end.
  */
 async function chargeDepreciation(tx: Prisma.TransactionClient, id: string) {
     const batch = await tx.batches.findUniqueOrThrow({ where: { id }, select: { actual_end_date: true } });
@@ -287,11 +288,34 @@ async function chargeDepreciation(tx: Prisma.TransactionClient, id: string) {
     });
     const houses = placements.map((p) => p.to_house_id).filter((v): v is string => v !== null);
 
-    const candidates = await tx.asset.findMany({
+    // Lock every asset this batch could charge, in id order, so a dispose or another batch closing at
+    // the same moment waits and then sees this charge (no paying past the cost, no write-off on top).
+    const lockable = await tx.asset.findMany({
         where: { status: "ACTIVE", purchase_date: { lte: end } },
+        select: { id: true },
+        orderBy: { id: "asc" },
+    });
+    if (lockable.length === 0) return;
+    await tx.$queryRaw`SELECT id FROM "Asset" WHERE id = ANY(${lockable.map((a) => a.id)}) ORDER BY id FOR UPDATE`;
+
+    // Re-read under the lock. A unit already disposed or used up is gone, whatever its asset row says.
+    // Location is where the unit was when the batch ended, not when its books close days later.
+    const candidates = await tx.asset.findMany({
+        where: {
+            id: { in: lockable.map((a) => a.id) },
+            status: "ACTIVE",
+            stock_unit: { status: { in: ["BOUND", "IN_USE"] } },
+        },
         include: {
             stock_unit: {
-                select: { houseAllocations: { orderBy: { occurred_at: "desc" }, take: 1, select: { house_id: true } } },
+                select: {
+                    houseAllocations: {
+                        where: { occurred_at: { lte: end } },
+                        orderBy: { occurred_at: "desc" },
+                        take: 1,
+                        select: { house_id: true },
+                    },
+                },
             },
         },
     });

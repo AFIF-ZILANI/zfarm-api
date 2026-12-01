@@ -19,12 +19,12 @@ export async function assetBook(tx: Tx, asset: { id: string; purchase_cost: Pris
 /**
  * Dispose an asset for good. Whatever cost hadn't reached a batch yet becomes a farm-level
  * "Equipment write-off" (batchless SHARED_CAPITAL expense) -- Finance counts it as a cost and
- * profit-split counts it as "not in batches". Already DISPOSED = nothing to do, so disposing the QR
- * unit and the asset can't write off twice. Runs inside the caller's transaction.
+ * profit-split counts it as "not in batches". Already DISPOSED = nothing to do, so it can't write off
+ * twice. Runs inside the caller's transaction.
  */
 export async function writeOffAsset(tx: Tx, assetId: string, actorId: string) {
-    // Lock the row so two disposes at once can't both see it ACTIVE.
-    await tx.$executeRaw`SELECT 1 FROM "Asset" WHERE id = ${assetId} FOR UPDATE`;
+    // Lock the row so two disposes at once can't both see it ACTIVE (a no-op if the caller holds it).
+    await tx.$queryRaw`SELECT id FROM "Asset" WHERE id = ${assetId} FOR UPDATE`;
     const asset = await tx.asset.findUnique({ where: { id: assetId } });
     if (!asset || asset.status === "DISPOSED") return;
     const { remaining } = await assetBook(tx, asset);

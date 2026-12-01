@@ -141,14 +141,34 @@ describe("Asset lifecycle", () => {
             expect(await prisma.expense.count({ where: { category: "EQUIPMENT_WRITE_OFF", remarks: { contains: a.id.slice(0, 8) } } })).toBe(0);
         });
 
-        test("disposing the QR unit disposes its asset and writes off once", async () => {
+        test("disposing the QR unit of a registered asset is refused: it goes through the Assets page", async () => {
+            const f = await boundStockUnit(actorId);
+            fixtures.push(f);
+            await mkAsset({ unitId: f.unitId });
+            await expect(StockUnitService.dispose(f.unitId)).rejects.toMatchObject({
+                status: 409,
+                message: "This is a registered asset. Dispose it on the Assets page, where you can see what gets written off.",
+            });
+            expect((await prisma.stockUnit.findUniqueOrThrow({ where: { id: f.unitId } })).status).toBe("BOUND");
+        });
+
+        test("disposing the asset disposes its QR unit too, and writes off once", async () => {
             const f = await boundStockUnit(actorId);
             fixtures.push(f);
             const a = await mkAsset({ unitId: f.unitId });
-            await StockUnitService.dispose(f.unitId, actorId);
-            expect((await AssetService.getById(a.id)).status).toBe("DISPOSED");
+            await AssetService.setStatus(a.id, "DISPOSED", actorId);
+            expect((await prisma.stockUnit.findUniqueOrThrow({ where: { id: f.unitId } })).status).toBe("DISPOSED");
             await expect(AssetService.setStatus(a.id, "DISPOSED", actorId)).rejects.toMatchObject({ status: 409 });
             expect(await prisma.expense.count({ where: { category: "EQUIPMENT_WRITE_OFF", remarks: { contains: a.id.slice(0, 8) } } })).toBe(1);
+        });
+
+        test("retiring at the same moment as disposing never undoes the disposal", async () => {
+            const a = await mkAsset();
+            await Promise.allSettled([
+                AssetService.setStatus(a.id, "RETIRED", actorId),
+                AssetService.setStatus(a.id, "DISPOSED", actorId),
+            ]);
+            expect((await AssetService.getById(a.id)).status).toBe("DISPOSED");
         });
 
         test("a disposed asset can't go back to active or retired", async () => {
