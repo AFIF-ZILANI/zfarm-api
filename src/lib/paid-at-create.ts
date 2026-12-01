@@ -10,9 +10,13 @@ export const PAYROLL_EXPENSE_CATEGORIES = ["SALARY", "FESTIVAL_BONUS", "SALARY_T
 /** Loan interest is written by LoanService and settled by the loan's own installment payment. */
 export const LOAN_INTEREST = "LOAN_INTEREST";
 
-/** Expenses settled by some other payment (a payout, a loan installment): never paid as an expense,
- * never counted as still owed. */
-export const NEVER_OWED_EXPENSE_CATEGORIES = [...PAYROLL_EXPENSE_CATEGORIES, LOAN_INTEREST];
+/** An asset disposed before it was paid off: its unpaid cost, booked as a farm cost (lib/asset-book).
+ * The money left when the asset was bought, so nobody is owed anything. */
+export const EQUIPMENT_WRITE_OFF = "EQUIPMENT_WRITE_OFF";
+
+/** Expenses settled by some other payment (a payout, a loan installment) or by none at all (a write-off):
+ * never paid as an expense, never counted as still owed. */
+export const NEVER_OWED_EXPENSE_CATEGORIES = [...PAYROLL_EXPENSE_CATEGORIES, LOAN_INTEREST, EQUIPMENT_WRITE_OFF];
 
 /**
  * A sale or purchase can be recorded with money already paid. That cash has to land somewhere the books

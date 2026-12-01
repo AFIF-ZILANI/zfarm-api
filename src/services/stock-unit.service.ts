@@ -24,7 +24,8 @@ import type {
 
 // Latest allocation = current location. Included on reads so callers still get "where is it".
 const withRelations = {
-    purchase_item: { include: { item: true } },
+    // purchase date prefills the asset form (web asset-create-dialog)
+    purchase_item: { include: { item: true, purchase: { select: { purchase_date: true } } } },
     houseAllocations: {
         orderBy: { occurred_at: "desc" as const },
         take: 1,
@@ -243,16 +244,18 @@ export const StockUnitService = {
         }
     },
 
-    /** DISPOSED is final. Whatever was still in the unit leaves stock with it (see writeOffRemainder). */
+    /** DISPOSED is final. Whatever was still in the unit leaves stock with it (see writeOffRemainder).
+     *  A unit registered as a live asset is refused: disposing it writes cost off to Finance, so it goes
+     *  through the Assets page (admin, with the amount shown), which disposes the unit as well. */
     async dispose(id: string) {
         return prisma.$transaction(async (tx) => {
-            const unit = await lockedUnit(tx, id);
-            if (unit.status === "DISPOSED")
-                throw AppError.conflict("StockUnit is already disposed");
-            if (unit.status === "SOLD") throw AppError.conflict("StockUnit is sold, it can't be disposed");
-            // A CONSUMED unit's remainder was already written off when it was marked used up.
-            if (unit.status !== "CONSUMED") await writeOffRemainder(tx, unit);
-            return tx.stockUnit.update({ where: { id }, data: { status: "DISPOSED" } });
+            const asset = await tx.asset.findUnique({ where: { stock_unit_id: id }, select: { status: true } });
+            if (asset && asset.status !== "DISPOSED") {
+                throw AppError.conflict(
+                    "This is a registered asset. Dispose it on the Assets page, where you can see what gets written off.",
+                );
+            }
+            return disposeUnitTx(tx, id);
         });
     },
 
@@ -453,6 +456,16 @@ function failedUnit(id: string, err: unknown): BulkUnitResult {
     if (e instanceof AppError) return { id, ok: false, status: e.status, message: e.message };
     console.error("[stock-unit bulk]", id, e);
     return { id, ok: false, status: 500, message: "Something went wrong" };
+}
+
+/** Dispose a unit inside the caller's transaction: what was left in it leaves stock, status DISPOSED. */
+export async function disposeUnitTx(tx: Prisma.TransactionClient, id: string) {
+    const unit = await lockedUnit(tx, id);
+    if (unit.status === "DISPOSED") throw AppError.conflict("StockUnit is already disposed");
+    if (unit.status === "SOLD") throw AppError.conflict("StockUnit is sold, it can't be disposed");
+    // A CONSUMED unit's remainder was already written off when it was marked used up.
+    if (unit.status !== "CONSUMED") await writeOffRemainder(tx, unit);
+    return tx.stockUnit.update({ where: { id }, data: { status: "DISPOSED" } });
 }
 
 export async function lockedUnit(tx: Prisma.TransactionClient, id: string) {

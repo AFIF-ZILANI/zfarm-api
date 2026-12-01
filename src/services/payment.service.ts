@@ -265,7 +265,7 @@ export async function writePayment(tx: Prisma.TransactionClient, data: PaymentWr
         });
         if (expense && NEVER_OWED_EXPENSE_CATEGORIES.includes(expense.category)) {
             throw AppError.badRequest(
-                "Salary, bonus and loan interest are paid through their payout or loan, not a payment",
+                "Salary, bonus and loan interest are paid through their payout or loan, and an equipment write-off isn't a bill, so none of them take a payment",
             );
         }
     }
