@@ -1,0 +1,143 @@
+import { describe, test, expect, beforeAll, afterAll } from "bun:test";
+import prisma from "@lib/db";
+import { AssetService } from "./asset.service";
+import { StockUnitService } from "./stock-unit.service";
+import { boundStockUnit, removeBoundStockUnit, provisionPrinted } from "@lib/test-fixtures";
+import { getDefaultActorId } from "@lib/current-actor";
+
+// Create / edit / retire / dispose an asset, and the book figures the web shows.
+let actorId: string;
+let batchIds: string[] = [];
+const assetIds: string[] = [];
+const unitIds: string[] = [];
+const fixtures: Awaited<ReturnType<typeof boundStockUnit>>[] = [];
+
+async function mkAsset(extra: { farm_wide?: boolean; unitId?: string } = {}) {
+    let unitId = extra.unitId;
+    if (!unitId) {
+        const [u] = await provisionPrinted(1);
+        unitIds.push(u!.id);
+        unitId = u!.id;
+    }
+    const a = await AssetService.create({
+        stock_unit_id: unitId,
+        name: "Generator",
+        purchase_cost: 10000,
+        purchase_date: new Date(),
+        useful_life_batches: 20,
+        ...(extra.farm_wide !== undefined && { farm_wide: extra.farm_wide }),
+    });
+    assetIds.push(a.id);
+    return a;
+}
+
+/** Pretend the asset was already charged: `n` closed batches at `amount` each, share 1. */
+async function charge(assetId: string, n: number, amount = 500) {
+    for (let i = 0; i < n; i++) {
+        const b = await prisma.batches.create({
+            data: {
+                batch_code: `LIFE-${crypto.randomUUID()}`,
+                breed: "CLASSIC",
+                expected_selling_date: new Date(Date.now() + 30 * 86400_000),
+                initial_chick_count: 100,
+            },
+        });
+        batchIds.push(b.id);
+        await prisma.assetDepreciation.create({ data: { asset_id: assetId, batch_id: b.id, amount, share: 1 } });
+    }
+}
+
+describe("Asset lifecycle", () => {
+    beforeAll(async () => {
+        actorId = await getDefaultActorId();
+    });
+
+    afterAll(async () => {
+        await prisma.expense.deleteMany({ where: { category: "EQUIPMENT_WRITE_OFF", OR: assetIds.map((id) => ({ remarks: { contains: id.slice(0, 8) } })) } });
+        await prisma.assetDepreciation.deleteMany({ where: { asset_id: { in: assetIds } } });
+        await prisma.asset.deleteMany({ where: { id: { in: assetIds } } });
+        await prisma.stockUnit.deleteMany({ where: { id: { in: unitIds } } });
+        for (const f of fixtures) await removeBoundStockUnit(f);
+        await prisma.batches.deleteMany({ where: { id: { in: batchIds } } });
+        batchIds = [];
+    });
+
+    describe("create and edit", () => {
+        test("create stores farm_wide", async () => {
+            const a = await mkAsset({ farm_wide: true });
+            expect(a.farm_wide).toBe(true);
+        });
+
+        test("update changes the life when it is above batches used", async () => {
+            const a = await mkAsset();
+            await charge(a.id, 6);
+            const updated = await AssetService.update(a.id, { useful_life_batches: 25 });
+            expect(updated.useful_life_batches).toBe(25);
+        });
+
+        test("update can switch farm_wide", async () => {
+            const a = await mkAsset();
+            expect((await AssetService.update(a.id, { farm_wide: true })).farm_wide).toBe(true);
+        });
+
+        test("update refuses a life at or below batches used", async () => {
+            const a = await mkAsset();
+            await charge(a.id, 6);
+            await expect(AssetService.update(a.id, { useful_life_batches: 6 })).rejects.toMatchObject({
+                status: 409,
+                message: "This asset has already been charged to 6 batches. Its life must be more than 6.",
+            });
+        });
+
+        test("update of a disposed asset is refused", async () => {
+            const a = await mkAsset();
+            await AssetService.setStatus(a.id, "DISPOSED", actorId);
+            await expect(AssetService.update(a.id, { useful_life_batches: 30 })).rejects.toMatchObject({ status: 409 });
+        });
+    });
+
+    describe("retire and dispose", () => {
+        test("dispose with 4000 unpaid writes one batchless equipment write-off of 4000", async () => {
+            const a = await mkAsset();
+            await charge(a.id, 12); // 6000 charged
+            await AssetService.setStatus(a.id, "DISPOSED", actorId);
+            const rows = await prisma.expense.findMany({ where: { category: "EQUIPMENT_WRITE_OFF", remarks: { contains: a.id.slice(0, 8) } } });
+            expect(rows.length).toBe(1);
+            expect(rows[0]!.amount.toNumber()).toBe(4000);
+            expect(rows[0]!.batch_id).toBeNull();
+            expect(rows[0]!.cost_type).toBe("SHARED_CAPITAL");
+            expect(rows[0]!.remarks).toContain("Generator");
+        });
+
+        test("dispose of a paid-off asset writes nothing off", async () => {
+            const a = await mkAsset();
+            await charge(a.id, 20);
+            await AssetService.setStatus(a.id, "DISPOSED", actorId);
+            expect(await prisma.expense.count({ where: { category: "EQUIPMENT_WRITE_OFF", remarks: { contains: a.id.slice(0, 8) } } })).toBe(0);
+        });
+
+        test("disposing the QR unit disposes its asset and writes off once", async () => {
+            const f = await boundStockUnit(actorId);
+            fixtures.push(f);
+            const a = await mkAsset({ unitId: f.unitId });
+            await StockUnitService.dispose(f.unitId, actorId);
+            expect((await AssetService.getById(a.id)).status).toBe("DISPOSED");
+            await expect(AssetService.setStatus(a.id, "DISPOSED", actorId)).rejects.toMatchObject({ status: 409 });
+            expect(await prisma.expense.count({ where: { category: "EQUIPMENT_WRITE_OFF", remarks: { contains: a.id.slice(0, 8) } } })).toBe(1);
+        });
+
+        test("a disposed asset can't go back to active or retired", async () => {
+            const a = await mkAsset();
+            await AssetService.setStatus(a.id, "DISPOSED", actorId);
+            await expect(AssetService.setStatus(a.id, "ACTIVE", actorId)).rejects.toMatchObject({ status: 409 });
+            await expect(AssetService.setStatus(a.id, "RETIRED", actorId)).rejects.toMatchObject({ status: 409 });
+        });
+
+        test("retire writes nothing off and can be re-activated", async () => {
+            const a = await mkAsset();
+            await AssetService.setStatus(a.id, "RETIRED", actorId);
+            expect(await prisma.expense.count({ where: { category: "EQUIPMENT_WRITE_OFF", remarks: { contains: a.id.slice(0, 8) } } })).toBe(0);
+            expect((await AssetService.setStatus(a.id, "ACTIVE", actorId)).status).toBe("ACTIVE");
+        });
+    });
+});

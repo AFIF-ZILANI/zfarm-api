@@ -119,7 +119,7 @@ describe("AssetService", () => {
         });
         createdAssetIds.push(asset!.id);
 
-        const retired = await AssetService.setStatus(asset!.id, "RETIRED");
+        const retired = await AssetService.setStatus(asset!.id, "RETIRED", await getDefaultActorId());
         expect(retired.status).toBe("RETIRED");
     });
 

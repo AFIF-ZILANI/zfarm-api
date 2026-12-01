@@ -13,3 +13,30 @@ export async function assetBook(tx: Tx, asset: { id: string; purchase_cost: Pris
     const remaining = Prisma.Decimal.max(D(asset.purchase_cost).minus(charged), 0);
     return { charged, used: D(sum._sum.share), remaining };
 }
+
+/**
+ * Dispose an asset for good. Whatever cost hadn't reached a batch yet becomes a farm-level
+ * "Equipment write-off" (batchless SHARED_CAPITAL expense) -- Finance counts it as a cost and
+ * profit-split counts it as "not in batches". Already DISPOSED = nothing to do, so disposing the QR
+ * unit and the asset can't write off twice. Runs inside the caller's transaction.
+ */
+export async function writeOffAsset(tx: Tx, assetId: string, actorId: string) {
+    // Lock the row so two disposes at once can't both see it ACTIVE.
+    await tx.$executeRaw`SELECT 1 FROM "Asset" WHERE id = ${assetId} FOR UPDATE`;
+    const asset = await tx.asset.findUnique({ where: { id: assetId } });
+    if (!asset || asset.status === "DISPOSED") return;
+    const { remaining } = await assetBook(tx, asset);
+    if (remaining.gt(0)) {
+        await tx.expense.create({
+            data: {
+                category: "EQUIPMENT_WRITE_OFF",
+                cost_type: "SHARED_CAPITAL",
+                amount: remaining.toDecimalPlaces(2),
+                date: new Date(),
+                remarks: `${asset.name} disposed before it was paid off (asset ${asset.id.slice(0, 8)})`,
+                recorded_by_id: actorId,
+            },
+        });
+    }
+    await tx.asset.update({ where: { id: assetId }, data: { status: "DISPOSED" } });
+}

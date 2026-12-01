@@ -129,7 +129,7 @@ export const StockUnitController = {
 
     async dispose(c: Context) {
         return withHandler(c, async () => {
-            const unit = await StockUnitService.dispose(c.req.param("id") ?? "");
+            const unit = await StockUnitService.dispose(c.req.param("id") ?? "", await getActorId(c));
             return sendSuccess(c, unit, "Stock unit disposed");
         });
     },
@@ -137,7 +137,7 @@ export const StockUnitController = {
     async setStatus(c: Context) {
         return withHandler(c, async () => {
             const body = getValid<SetStockUnitStatusInput>(c, "json");
-            const unit = await StockUnitService.setStatus(c.req.param("id") ?? "", body.status);
+            const unit = await StockUnitService.setStatus(c.req.param("id") ?? "", body.status, await getActorId(c));
             return sendSuccess(c, unit, "Stock unit status updated");
         });
     },

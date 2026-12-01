@@ -2,7 +2,8 @@ import prisma from "@lib/db";
 import { AppError } from "@lib/app-error";
 import { handlePrismaWriteError } from "@lib/prisma-errors";
 import { toSkipTake, buildMeta } from "@lib/pagination";
-import type { CreateAssetInput, ListAssetsQuery } from "@validators/asset.validator";
+import type { CreateAssetInput, ListAssetsQuery, UpdateAssetInput } from "@validators/asset.validator";
+import { assetBook, writeOffAsset } from "@lib/asset-book";
 
 export const AssetService = {
     async getAll(query: ListAssetsQuery) {
@@ -32,11 +33,43 @@ export const AssetService = {
     },
 
     async create(data: CreateAssetInput) {
+        const { farm_wide, ...rest } = data;
         try {
-            return await prisma.asset.create({ data, include: { stock_unit: true } });
+            return await prisma.asset.create({
+                data: { ...rest, ...(farm_wide !== undefined && { farm_wide }) },
+                include: { stock_unit: true },
+            });
         } catch (err) {
             return handlePrismaWriteError(err);
         }
+    },
+
+    /**
+     * Change the estimated life or the whole-farm flag. Only batches that haven't closed yet feel it:
+     * the next charge re-spreads what's left (lib/asset-charge), closed batches' rows never change.
+     */
+    async update(id: string, data: UpdateAssetInput) {
+        return prisma.$transaction(async (tx) => {
+            const asset = await tx.asset.findUnique({ where: { id } });
+            if (!asset) throw AppError.notFound("Asset");
+            if (asset.status === "DISPOSED") throw AppError.conflict("A disposed asset can't be changed.");
+            if (data.useful_life_batches !== undefined) {
+                const { used } = await assetBook(tx, asset);
+                if (used.gte(data.useful_life_batches)) {
+                    const n = used.toDecimalPlaces(2).toString();
+                    throw AppError.conflict(
+                        `This asset has already been charged to ${n} batches. Its life must be more than ${n}.`,
+                    );
+                }
+            }
+            return tx.asset.update({
+                where: { id },
+                data: {
+                    ...(data.useful_life_batches !== undefined && { useful_life_batches: data.useful_life_batches }),
+                    ...(data.farm_wide !== undefined && { farm_wide: data.farm_wide }),
+                },
+            });
+        });
     },
 
     /**
@@ -62,9 +95,20 @@ export const AssetService = {
         return prisma.asset.delete({ where: { id } });
     },
 
-    async setStatus(id: string, status: "ACTIVE" | "RETIRED" | "DISPOSED") {
-        const asset = await prisma.asset.findUnique({ where: { id } });
-        if (!asset) throw AppError.notFound("Asset");
-        return prisma.asset.update({ where: { id }, data: { status } });
+    /**
+     * RETIRED pauses charging and can be undone. DISPOSED is final and writes the unpaid cost off to
+     * Finance (writeOffAsset).
+     */
+    async setStatus(id: string, status: "ACTIVE" | "RETIRED" | "DISPOSED", actorId: string) {
+        return prisma.$transaction(async (tx) => {
+            const asset = await tx.asset.findUnique({ where: { id } });
+            if (!asset) throw AppError.notFound("Asset");
+            if (asset.status === "DISPOSED") throw AppError.conflict("This asset is already disposed. Disposal is final.");
+            if (status === "DISPOSED") {
+                await writeOffAsset(tx, id, actorId);
+                return tx.asset.findUniqueOrThrow({ where: { id } });
+            }
+            return tx.asset.update({ where: { id }, data: { status } });
+        });
     },
 };
