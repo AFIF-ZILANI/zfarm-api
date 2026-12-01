@@ -10,6 +10,7 @@ import type {
 } from "@validators/expense.validator";
 import {
     LOAN_INTEREST,
+    EQUIPMENT_WRITE_OFF,
     NEVER_OWED_EXPENSE_CATEGORIES,
     recordPaidAtCreate,
     requirePaidInstrument,
@@ -143,6 +144,9 @@ export function checkExpensePaid(
 ) {
     if (data.category === LOAN_INTEREST) {
         throw AppError.badRequest("Loan interest is recorded by paying the loan's installment");
+    }
+    if (data.category === EQUIPMENT_WRITE_OFF) {
+        throw AppError.badRequest("An equipment write-off is made by disposing the asset on the Assets page");
     }
     const paid = new Prisma.Decimal(data.paid_amount ?? 0);
     if (paid.greaterThan(0) && NEVER_OWED_EXPENSE_CATEGORIES.includes(data.category)) {

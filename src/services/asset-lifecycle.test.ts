@@ -4,6 +4,8 @@ import { AssetService } from "./asset.service";
 import { StockUnitService } from "./stock-unit.service";
 import { boundStockUnit, removeBoundStockUnit, provisionPrinted } from "@lib/test-fixtures";
 import { getDefaultActorId } from "@lib/current-actor";
+import { FinanceService } from "./finance.service";
+import { checkExpensePaid } from "./expense.service";
 
 // Create / edit / retire / dispose an asset, and the book figures the web shows.
 let actorId: string;
@@ -91,6 +93,14 @@ describe("Asset lifecycle", () => {
             });
         });
 
+        test("the refusal says 'batch' for one", async () => {
+            const a = await mkAsset();
+            await charge(a.id, 1);
+            await expect(AssetService.update(a.id, { useful_life_batches: 1 })).rejects.toMatchObject({
+                message: "This asset has already been charged to 1 batch. Its life must be more than 1.",
+            });
+        });
+
         test("update of a disposed asset is refused", async () => {
             const a = await mkAsset();
             await AssetService.setStatus(a.id, "DISPOSED", actorId);
@@ -109,6 +119,19 @@ describe("Asset lifecycle", () => {
             expect(rows[0]!.batch_id).toBeNull();
             expect(rows[0]!.cost_type).toBe("SHARED_CAPITAL");
             expect(rows[0]!.remarks).toContain("Generator");
+        });
+
+        test("a write-off is a cost, not a bill: it never shows as money we owe", async () => {
+            const before = (await FinanceService.owed(50)).payables.total;
+            const a = await mkAsset();
+            await AssetService.setStatus(a.id, "DISPOSED", actorId);
+            expect((await FinanceService.owed(50)).payables.total).toBe(before);
+        });
+
+        test("a write-off can't be typed in as an ordinary expense", () => {
+            expect(() => checkExpensePaid({ category: "EQUIPMENT_WRITE_OFF" })).toThrow(
+                "An equipment write-off is made by disposing the asset on the Assets page",
+            );
         });
 
         test("dispose of a paid-off asset writes nothing off", async () => {

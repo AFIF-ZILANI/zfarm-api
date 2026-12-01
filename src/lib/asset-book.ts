@@ -1,5 +1,6 @@
 import { Prisma } from "../../prisma/generated/prisma/client";
 import { nextCharge } from "./asset-charge";
+import { EQUIPMENT_WRITE_OFF } from "./paid-at-create";
 
 type Tx = Prisma.TransactionClient;
 const D = (v: Prisma.Decimal | number | null | undefined) => new Prisma.Decimal(v ?? 0);
@@ -30,7 +31,7 @@ export async function writeOffAsset(tx: Tx, assetId: string, actorId: string) {
     if (remaining.gt(0)) {
         await tx.expense.create({
             data: {
-                category: "EQUIPMENT_WRITE_OFF",
+                category: EQUIPMENT_WRITE_OFF,
                 cost_type: "SHARED_CAPITAL",
                 amount: remaining.toDecimalPlaces(2),
                 date: new Date(),

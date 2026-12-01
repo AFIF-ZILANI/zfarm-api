@@ -88,7 +88,7 @@ export const AssetService = {
                 if (used.gte(data.useful_life_batches)) {
                     const n = used.toDecimalPlaces(2).toString();
                     throw AppError.conflict(
-                        `This asset has already been charged to ${n} batches. Its life must be more than ${n}.`,
+                        `This asset has already been charged to ${n} ${used.eq(1) ? "batch" : "batches"}. Its life must be more than ${n}.`,
                     );
                 }
             }
