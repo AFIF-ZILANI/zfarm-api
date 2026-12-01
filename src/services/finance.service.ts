@@ -76,7 +76,9 @@ async function costsIn(
             where: { date: { gte: from, lt: to }, cost_type: { not: "STOCK" } },
             _sum: { amount: true },
         }),
-        prisma.assetDepreciation.aggregate({
+        // Batch rows are equipment depreciation; rows with no batch are idle days (farm-level).
+        prisma.assetDepreciation.groupBy({
+            by: ["batch_id"],
             where: { computed_at: { gte: from, lt: to } },
             _sum: { amount: true },
         }),
@@ -122,7 +124,10 @@ async function costsIn(
     }
     for (const e of expenses)
         add("EXPENSE", e.category, labels.expense.get(e.category) ?? e.category, D(e._sum.amount));
-    add("DEPRECIATION", "DEPRECIATION", "Equipment depreciation", D(depreciation._sum.amount));
+    const idleRows = depreciation.filter((d) => d.batch_id === null);
+    const sumOf = (rows: typeof depreciation) => rows.reduce((t, d) => t.plus(D(d._sum.amount)), D(0));
+    add("DEPRECIATION", "DEPRECIATION", "Equipment depreciation", sumOf(depreciation.filter((d) => d.batch_id !== null)));
+    add("DEPRECIATION", "EQUIPMENT_IDLE", "Equipment idle cost", sumOf(idleRows));
     const lost = losses.reduce(
         (sum, l) => sum.plus(l.quantity.times(avg.get(l.item_id) ?? 0)),
         D(0),

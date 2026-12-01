@@ -2,10 +2,14 @@ import { Prisma } from "../../prisma/generated/prisma/client";
 
 type Decimal = Prisma.Decimal;
 
+/** A month of equipment life in days (365.25 / 12). Life is entered in months, charged by the day. */
+export const DAYS_PER_MONTH = 30.4375;
+export const lifeDays = (months: number) => months * DAYS_PER_MONTH;
+
 /**
- * What one closing batch pays for an asset. Worked out fresh from the asset's history each time
- * (charged so far, batches used so far), so editing the life re-spreads only what's left and a
- * paid-off asset costs 0. share = 1 for house equipment, 1/n for farm-wide split n ways.
+ * What a stretch of days costs an asset (a batch's days, or idle days). Worked out fresh from the asset's
+ * history each time (charged so far, days used so far, both in life days), so editing the life re-spreads
+ * only what's left and a paid-off asset costs 0. share = the days being charged.
  * The last share of life sweeps the remainder, so the total lands exactly on the cost (house or farm-wide).
  */
 export function nextCharge(i: {

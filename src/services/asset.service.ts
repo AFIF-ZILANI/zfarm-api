@@ -5,7 +5,8 @@ import { toSkipTake, buildMeta } from "@lib/pagination";
 import type { CreateAssetInput, ListAssetsQuery, UpdateAssetInput } from "@validators/asset.validator";
 import { assetBook, bookFigures, writeOffAsset } from "@lib/asset-book";
 import { disposeUnitTx } from "@services/stock-unit.service";
-import type { Prisma } from "../../prisma/generated/prisma/client";
+import { Prisma } from "../../prisma/generated/prisma/client";
+import { DAYS_PER_MONTH } from "@lib/asset-charge";
 
 // Where the equipment sits now = its unit's latest move (null house = back in the warehouse).
 const whereNow = {
@@ -92,19 +93,21 @@ export const AssetService = {
         return prisma.$transaction(async (tx) => {
             const asset = await lockAsset(tx, id);
             if (asset.status === "DISPOSED") throw AppError.conflict("A disposed asset can't be changed.");
-            if (data.useful_life_batches !== undefined) {
+            if (data.useful_life_months !== undefined) {
                 const { used } = await assetBook(tx, asset);
-                if (used.gte(data.useful_life_batches)) {
-                    const n = used.toDecimalPlaces(2).toString();
+                const usedMonths = used.dividedBy(DAYS_PER_MONTH);
+                if (usedMonths.gte(data.useful_life_months)) {
+                    const shown = usedMonths.toDecimalPlaces(1, Prisma.Decimal.ROUND_UP);
+                    const least = usedMonths.floor().plus(1);
                     throw AppError.conflict(
-                        `This asset has already been charged to ${n} ${used.eq(1) ? "batch" : "batches"}. Its life must be more than ${n}.`,
+                        `This asset has already used ${shown.toString()} ${shown.eq(1) ? "month" : "months"} of its life, so its life must be at least ${least.toString()} months.`,
                     );
                 }
             }
             return tx.asset.update({
                 where: { id },
                 data: {
-                    ...(data.useful_life_batches !== undefined && { useful_life_batches: data.useful_life_batches }),
+                    ...(data.useful_life_months !== undefined && { useful_life_months: data.useful_life_months }),
                     ...(data.farm_wide !== undefined && { farm_wide: data.farm_wide }),
                 },
             });
@@ -122,9 +125,12 @@ export const AssetService = {
     async remove(id: string) {
         const asset = await prisma.asset.findUnique({
             where: { id },
-            select: { _count: { select: { depreciations: true } } },
+            select: { status: true, _count: { select: { depreciations: true } } },
         });
         if (!asset) throw AppError.notFound("Asset");
+        if (asset.status === "DISPOSED") {
+            throw AppError.conflict("A disposed asset can't be deleted: its write-off in Finance points at it.");
+        }
         if (asset._count.depreciations > 0) {
             throw AppError.conflict(
                 "Asset has depreciation history and cannot be deleted. Retire it instead.",

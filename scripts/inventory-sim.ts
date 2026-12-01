@@ -403,7 +403,7 @@ check("lot is whole again (2 of 2 linked)", (await prisma.stockUnit.count({ wher
 
 // ═══ 8. assets + depreciation ═══════════════════════════════════════════════
 section = "8 assets";
-const mkAsset = (unit: string, name: string, cost = 2500, life = 5) => api("admin", "POST", "/assets", { stock_unit_id: unit, name, purchase_cost: cost, purchase_date: ago(14), useful_life_batches: life });
+const mkAsset = (unit: string, name: string, cost = 2500, life = 5) => api("admin", "POST", "/assets", { stock_unit_id: unit, name, purchase_cost: cost, purchase_date: ago(14), useful_life_months: life * 2 });
 const as1 = await mkAsset(ht[0]!, "Heater #1");
 check("asset registered on a heater unit", as1.status === 201 && as1.data?.status === "ACTIVE", `${as1.status}`);
 probe("second asset on the same unit -> 409", await mkAsset(ht[0]!, "dup"), 409, "one unit became two assets");

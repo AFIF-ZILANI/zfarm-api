@@ -71,7 +71,10 @@ export const ExpenseService = {
             else if (r.cost_type === "SHARED_PERIOD") out.shared += amount;
             else if (r.cost_type === "STOCK") out.stock += amount;
             else out.capital += amount;
-            if (NEVER_OWED_EXPENSE_CATEGORIES.includes(r.category)) out.paid += amount;
+            // A write-off is a cost, not a payment: no money moved, so it's neither paid nor unpaid.
+            if (r.category === EQUIPMENT_WRITE_OFF) {
+                /* counted in total only */
+            } else if (NEVER_OWED_EXPENSE_CATEGORIES.includes(r.category)) out.paid += amount;
             else {
                 const p = Math.min(amount, paidBy.get(r.id) ?? 0);
                 out.paid += p;

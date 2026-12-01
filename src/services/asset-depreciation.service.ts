@@ -13,7 +13,7 @@ export const AssetDepreciationService = {
         const [depreciations, total] = await Promise.all([
             prisma.assetDepreciation.findMany({
                 where,
-                include: { asset: true },
+                include: { asset: true, batch: { select: { id: true, batch_code: true } } },
                 orderBy: { computed_at: "desc" },
                 ...toSkipTake(query),
             }),

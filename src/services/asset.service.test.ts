@@ -36,7 +36,7 @@ describe("AssetService", () => {
             name: "Incubator",
             purchase_cost: 50000,
             purchase_date: new Date(),
-            useful_life_batches: 20,
+            useful_life_months: 20,
         });
         createdAssetIds.push(asset!.id);
 
@@ -63,7 +63,7 @@ describe("AssetService", () => {
             name: "Relocated Asset",
             purchase_cost: 25000,
             purchase_date: new Date(),
-            useful_life_batches: 15,
+            useful_life_months: 15,
         });
         createdAssetIds.push(asset!.id);
 
@@ -85,7 +85,7 @@ describe("AssetService", () => {
             name: "First Asset",
             purchase_cost: 1000,
             purchase_date: new Date(),
-            useful_life_batches: 5,
+            useful_life_months: 5,
         });
         createdAssetIds.push(first!.id);
 
@@ -95,7 +95,7 @@ describe("AssetService", () => {
                 name: "Second Asset",
                 purchase_cost: 2000,
                 purchase_date: new Date(),
-                useful_life_batches: 5,
+                useful_life_months: 5,
             }),
         ).rejects.toMatchObject({ status: 409 });
     });
@@ -115,7 +115,7 @@ describe("AssetService", () => {
             name: "Retirable",
             purchase_cost: 3000,
             purchase_date: new Date(),
-            useful_life_batches: 8,
+            useful_life_months: 8,
         });
         createdAssetIds.push(asset!.id);
 
@@ -132,7 +132,7 @@ describe("AssetService", () => {
             name: "Mis-registered Asset",
             purchase_cost: 1000,
             purchase_date: new Date(),
-            useful_life_batches: 5,
+            useful_life_months: 5,
         });
         await AssetService.remove(asset!.id);
 
@@ -143,7 +143,7 @@ describe("AssetService", () => {
             name: "Correctly Registered Asset",
             purchase_cost: 1000,
             purchase_date: new Date(),
-            useful_life_batches: 5,
+            useful_life_months: 5,
         });
         createdAssetIds.push(reRegistered!.id);
     });
@@ -157,7 +157,7 @@ describe("AssetService", () => {
             name: "Depreciated Asset",
             purchase_cost: 10000,
             purchase_date: new Date(),
-            useful_life_batches: 10,
+            useful_life_months: 10,
         });
         createdAssetIds.push(asset!.id);
 
@@ -170,7 +170,7 @@ describe("AssetService", () => {
             },
         });
         await prisma.assetDepreciation.create({
-            data: { asset_id: asset!.id, batch_id: batch.id, amount: 1000 },
+            data: { asset_id: asset!.id, batch_id: batch.id, amount: 1000, days: 30 },
         });
 
         await expect(AssetService.remove(asset!.id)).rejects.toBeInstanceOf(AppError);
@@ -190,7 +190,7 @@ describe("AssetService", () => {
             name: "Depreciation Test Asset",
             purchase_cost: 10000,
             purchase_date: new Date(),
-            useful_life_batches: 10,
+            useful_life_months: 10,
         });
         createdAssetIds.push(asset!.id);
 
@@ -205,7 +205,7 @@ describe("AssetService", () => {
             },
         });
         await prisma.assetDepreciation.create({
-            data: { asset_id: asset!.id, batch_id: batch.id, amount: 1000 },
+            data: { asset_id: asset!.id, batch_id: batch.id, amount: 1000, days: 30 },
         });
 
         const { assets } = await AssetService.getAll({ page: 1, limit: 100 });
@@ -215,7 +215,7 @@ describe("AssetService", () => {
         expect(listRow!.depreciations[0]!.amount.toString()).toBe("1000");
 
         const detail = await AssetService.getById(asset!.id);
-        expect(detail.depreciations[0]!.batch.batch_code).toBe(batch.batch_code);
+        expect(detail.depreciations[0]!.batch?.batch_code).toBe(batch.batch_code);
 
         await prisma.assetDepreciation.deleteMany({ where: { asset_id: asset!.id } });
         await prisma.weightRecords.deleteMany({ where: { batch_id: batch.id } }); // the Day-1 start weight

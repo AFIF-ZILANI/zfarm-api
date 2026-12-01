@@ -1,19 +1,19 @@
 import { Prisma } from "../../prisma/generated/prisma/client";
-import { nextCharge } from "./asset-charge";
+import { DAYS_PER_MONTH, lifeDays, nextCharge } from "./asset-charge";
 import { EQUIPMENT_WRITE_OFF } from "./paid-at-create";
 
 type Tx = Prisma.TransactionClient;
 const D = (v: Prisma.Decimal | number | null | undefined) => new Prisma.Decimal(v ?? 0);
 
-/** An asset's running totals: cost charged to batches so far, batches used (sum of shares), cost left. */
+/** An asset's running totals: cost charged so far (batches + idle), days used, cost left. */
 export async function assetBook(tx: Tx, asset: { id: string; purchase_cost: Prisma.Decimal }) {
     const sum = await tx.assetDepreciation.aggregate({
         where: { asset_id: asset.id },
-        _sum: { amount: true, share: true },
+        _sum: { amount: true, days: true },
     });
     const charged = D(sum._sum.amount);
     const remaining = Prisma.Decimal.max(D(asset.purchase_cost).minus(charged), 0);
-    return { charged, used: D(sum._sum.share), remaining };
+    return { charged, used: D(sum._sum.days), remaining };
 }
 
 /**
@@ -43,27 +43,31 @@ export async function writeOffAsset(tx: Tx, assetId: string, actorId: string) {
     await tx.asset.update({ where: { id: assetId }, data: { status: "DISPOSED" } });
 }
 
-/** The figures the web shows, from rows already loaded (no query per asset). Money at 2 dp, batches trimmed. */
+/** The figures the web shows, from rows already loaded (no query per asset). Money at 2 dp. */
 export function bookFigures(asset: {
     purchase_cost: Prisma.Decimal;
-    useful_life_batches: number;
-    depreciations: { amount: Prisma.Decimal; share: Prisma.Decimal }[];
+    useful_life_months: number;
+    depreciations: { amount: Prisma.Decimal; days: Prisma.Decimal; batch_id: string | null }[];
 }) {
     const charged = asset.depreciations.reduce((t, d) => t.plus(d.amount), D(0));
-    const used = asset.depreciations.reduce((t, d) => t.plus(d.share), D(0));
+    const used = asset.depreciations.reduce((t, d) => t.plus(d.days), D(0));
+    const idle = asset.depreciations.filter((d) => d.batch_id === null).reduce((t, d) => t.plus(d.amount), D(0));
     const remaining = Prisma.Decimal.max(D(asset.purchase_cost).minus(charged), 0);
     return {
         charged: charged.toFixed(2),
         remaining: remaining.toFixed(2),
-        used: used.toDecimalPlaces(2).toString(),
+        idle: idle.toFixed(2),
+        // Months of life used so far (batch days + idle days), one decimal, rounded up so the web and the
+        // server agree on "its life must be more than this".
+        used_months: used.dividedBy(DAYS_PER_MONTH).toDecimalPlaces(1, Prisma.Decimal.ROUND_UP).toString(),
         paid_off: remaining.isZero(),
-        // What the next batch pays for a full share (farm-wide splits it across the batches running).
-        per_batch: nextCharge({
+        // What a month of use costs from now on (the rate for the life left).
+        per_month: nextCharge({
             cost: D(asset.purchase_cost),
-            life: asset.useful_life_batches,
+            life: lifeDays(asset.useful_life_months),
             charged,
             used,
-            share: D(1),
+            share: D(DAYS_PER_MONTH),
         }).toFixed(2),
     };
 }

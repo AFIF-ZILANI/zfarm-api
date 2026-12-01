@@ -1091,7 +1091,8 @@ model Asset {
   name                String
   purchase_cost       Decimal     @db.Decimal(10, 2)
   purchase_date       DateTime
-  useful_life_batches Int
+  // Expected life in months (time ages equipment, not batches). Life in days = months x 30.4375.
+  useful_life_months  Int
   // Shared by the whole farm (generator, pump): charged to every closing batch, split across the
   // batches running at the time. false = fixed in one house, charged to batches in that house.
   farm_wide           Boolean     @default(false)
@@ -1105,10 +1106,12 @@ model AssetDepreciation {
   id          String   @id @default(uuid())
   asset_id    String
   asset       Asset    @relation(fields: [asset_id], references: [id])
-  batch_id    String
-  batch       Batches  @relation(fields: [batch_id], references: [id])
+  // The batch that paid; null = idle cost (days no batch used it), a farm-level cost.
+  batch_id    String?
+  batch       Batches? @relation(fields: [batch_id], references: [id])
   amount      Decimal  @db.Decimal(10, 2) // see lib/asset-charge.ts, computed at batch close
-  share       Decimal  @default(1) @db.Decimal(6, 4) // 1 = house equipment; 1/n = farm-wide split across n running batches
+  days        Decimal  @db.Decimal(10, 4) // day-equivalents this row covers (farm-wide days count 1/n)
+  period_end  DateTime? // idle rows: the last farm day covered (the next idle window starts after it)
   computed_at DateTime @default(now())
 
   @@unique([asset_id, batch_id])

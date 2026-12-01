@@ -13,7 +13,8 @@ import type {
 import { markEmptiedHousesCleaning } from "@lib/house-turnaround";
 import { farmDay } from "@lib/farm-day";
 import { assetBook } from "@lib/asset-book";
-import { nextCharge } from "@lib/asset-charge";
+import { lifeDays, nextCharge } from "@lib/asset-charge";
+import { batchDays, idleDays, type Arrival, type Move, type Span } from "@lib/asset-days";
 import { getSettlementDays } from "@services/farm-settings.service";
 
 const include = { houseBalances: { include: { house: true } } } as const;
@@ -266,30 +267,29 @@ export const BatchService = {
     },
 };
 
+const DAY = 86_400_000;
+const dayNo = (d: Date) => Math.round(farmDay(d).getTime() / DAY);
+
 /**
- * Charge equipment depreciation to a batch whose books are closing. No usage scan is needed:
- *  - house equipment: every ACTIVE asset whose unit sits in a house this batch used, share 1;
- *  - farm-wide (generator, pump): every ACTIVE farm-wide asset, split across the batches running
- *    when this one ended, share 1/n.
- * Only assets bought by the batch's end. The amount comes from the asset's history (lib/asset-charge),
- * so a paid-off asset charges nothing and a life change re-spreads what's left. Upserted with
- * update:{} so a retry never double-charges, and a closed batch's row is never rewritten.
- * Location = the unit's house as of the batch's end, so a SOLD batch's settlement window doesn't move it.
- * ponytail: a move between houses during the batch isn't followed, only where it stood at the end.
+ * Charge equipment to a batch whose books are closing, by the day (life is in months, lib/asset-days):
+ *  - house equipment: each farm day of the batch's run that it occupied the house the unit sat in;
+ *  - farm-wide (generator, pump): 1/n of each day it ran, n = batches running that day.
+ * Then idle cost: for every active asset, the days since its last idle row up to this batch's end that no
+ * batch used it, written as one row with no batch -- a farm-level cost.
+ * Only ACTIVE assets with a live unit, bought by the batch's end. Amounts come from the asset's history
+ * (lib/asset-charge), so a paid-off asset charges nothing and a life change re-spreads what's left.
+ * Batch rows are upserted with update:{} so a retry never double-charges; a closed batch's row never changes.
+ * ponytail: loads every batch and house arrival on the farm per close -- dozens of rows at farm scale.
  */
 async function chargeDepreciation(tx: Prisma.TransactionClient, id: string) {
-    const batch = await tx.batches.findUniqueOrThrow({ where: { id }, select: { actual_end_date: true } });
+    const batch = await tx.batches.findUniqueOrThrow({
+        where: { id },
+        select: { starting_date: true, actual_end_date: true },
+    });
     const end = batch.actual_end_date ?? new Date();
 
-    const placements = await tx.batchHouseAllocation.findMany({
-        where: { batch_id: id, to_house_id: { not: null } },
-        select: { to_house_id: true },
-        distinct: ["to_house_id"],
-    });
-    const houses = placements.map((p) => p.to_house_id).filter((v): v is string => v !== null);
-
-    // Lock every asset this batch could charge, in id order, so a dispose or another batch closing at
-    // the same moment waits and then sees this charge (no paying past the cost, no write-off on top).
+    // Lock every asset this close could charge, in id order, so a dispose or another batch closing at the
+    // same moment waits and then sees this charge (no paying past the cost, no write-off on top).
     const lockable = await tx.asset.findMany({
         where: { status: "ACTIVE", purchase_date: { lte: end } },
         select: { id: true },
@@ -299,8 +299,8 @@ async function chargeDepreciation(tx: Prisma.TransactionClient, id: string) {
     await tx.$queryRaw`SELECT id FROM "Asset" WHERE id = ANY(${lockable.map((a) => a.id)}) ORDER BY id FOR UPDATE`;
 
     // Re-read under the lock. A unit already disposed or used up is gone, whatever its asset row says.
-    // Location is where the unit was when the batch ended, not when its books close days later.
-    const candidates = await tx.asset.findMany({
+    // Moves are read up to the batch's end, so a sold batch's settlement window doesn't change them.
+    const assets = await tx.asset.findMany({
         where: {
             id: { in: lockable.map((a) => a.id) },
             status: "ACTIVE",
@@ -311,48 +311,76 @@ async function chargeDepreciation(tx: Prisma.TransactionClient, id: string) {
                 select: {
                     houseAllocations: {
                         where: { occurred_at: { lte: end } },
-                        orderBy: { occurred_at: "desc" },
-                        take: 1,
-                        select: { house_id: true },
+                        orderBy: { occurred_at: "asc" },
+                        select: { house_id: true, occurred_at: true },
                     },
                 },
             },
         },
     });
-    const inBatchHouse = (a: (typeof candidates)[number]) => {
-        const here = a.stock_unit.houseAllocations[0]?.house_id;
-        return here != null && houses.includes(here);
-    };
-    const farmWide = candidates.filter((a) => a.farm_wide);
-    const houseAssets = candidates.filter((a) => !a.farm_wide && inBatchHouse(a));
-    if (farmWide.length === 0 && houseAssets.length === 0) return;
+    if (assets.length === 0) return;
 
-    let farmShare = new Prisma.Decimal(1);
-    if (farmWide.length > 0) {
-        const running = await tx.batches.count({
-            where: { starting_date: { lte: end }, OR: [{ actual_end_date: null }, { actual_end_date: { gte: end } }] },
-        });
-        farmShare = new Prisma.Decimal(1).dividedBy(Math.max(running, 1)).toDecimalPlaces(4);
-    }
+    const [batches, allocations] = await Promise.all([
+        tx.batches.findMany({ select: { id: true, starting_date: true, actual_end_date: true } }),
+        tx.batchHouseAllocation.findMany({
+            where: { to_house_id: { not: null } },
+            select: { batch_id: true, to_house_id: true, occurred_at: true, reason: true },
+        }),
+    ]);
+    const spans = new Map<string, Span>(
+        batches.map((b) => [b.id, { start: dayNo(b.starting_date), end: b.actual_end_date ? dayNo(b.actual_end_date) : null }]),
+    );
+    // Placement (INITIAL) counts from the batch's starting date, however late it was typed in.
+    const arrivals: Arrival[] = allocations.map((a) => ({
+        batch: a.batch_id,
+        house: a.to_house_id!,
+        day: a.reason === "INITIAL" ? (spans.get(a.batch_id)?.start ?? dayNo(a.occurred_at)) : dayNo(a.occurred_at),
+        at: a.occurred_at.getTime(),
+    }));
+    const startDay = dayNo(batch.starting_date);
+    const endDay = dayNo(end);
 
-    const charges = [
-        ...houseAssets.map((a) => ({ asset: a, share: new Prisma.Decimal(1) })),
-        ...farmWide.map((a) => ({ asset: a, share: farmShare })),
-    ];
-    for (const { asset, share } of charges) {
-        const book = await assetBook(tx, asset);
-        const amount = nextCharge({
-            cost: asset.purchase_cost,
-            life: asset.useful_life_batches,
-            charged: book.charged,
-            used: book.used,
-            share,
+    for (const asset of assets) {
+        const moves: Move[] = asset.stock_unit.houseAllocations.map((m) => ({ day: dayNo(m.occurred_at), house: m.house_id }));
+        const common = { farmWide: asset.farm_wide, moves, arrivals, spans };
+        const charge = async (days: number) => {
+            const book = await assetBook(tx, asset);
+            return nextCharge({
+                cost: asset.purchase_cost,
+                life: lifeDays(asset.useful_life_months),
+                charged: book.charged,
+                used: book.used,
+                share: new Prisma.Decimal(days),
+            });
+        };
+
+        const boughtDay = dayNo(asset.purchase_date);
+        const days = batchDays({ ...common, batch: id, from: Math.max(startDay, boughtDay), to: endDay });
+        if (days > 0) {
+            const amount = await charge(days);
+            if (!amount.isZero()) {
+                await tx.assetDepreciation.upsert({
+                    where: { asset_id_batch_id: { asset_id: asset.id, batch_id: id } },
+                    create: { asset_id: asset.id, batch_id: id, amount, days },
+                    update: {},
+                });
+            }
+        }
+
+        const lastIdle = await tx.assetDepreciation.findFirst({
+            where: { asset_id: asset.id, batch_id: null },
+            orderBy: { period_end: "desc" },
+            select: { period_end: true },
         });
-        if (amount.isZero()) continue;
-        await tx.assetDepreciation.upsert({
-            where: { asset_id_batch_id: { asset_id: asset.id, batch_id: id } },
-            create: { asset_id: asset.id, batch_id: id, amount, share },
-            update: {},
-        });
+        const from = lastIdle?.period_end ? dayNo(lastIdle.period_end) + 1 : boughtDay;
+        const idle = idleDays({ ...common, from, to: endDay });
+        if (idle > 0) {
+            const amount = await charge(idle);
+            if (!amount.isZero()) {
+                await tx.assetDepreciation.create({
+                    data: { asset_id: asset.id, amount, days: idle, period_end: new Date(endDay * DAY) },
+                });
+            }
+        }
     }
 }
