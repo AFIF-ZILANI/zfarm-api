@@ -31,6 +31,9 @@ async function lockAsset(tx: Prisma.TransactionClient, id: string) {
     return asset;
 }
 
+/** Rows that charged something. A zero idle row only marks where idle counting starts (the upgrade). */
+const CHARGED = { amount: { gt: 0 } };
+
 type WithUnit = { stock_unit: { houseAllocations: { house: { id: string; name: string } | null }[] } };
 const houseOf = (a: WithUnit) => a.stock_unit.houseAllocations[0]?.house ?? null;
 
@@ -40,7 +43,7 @@ export const AssetService = {
         const [assets, total] = await Promise.all([
             prisma.asset.findMany({
                 where,
-                include: { depreciations: true, ...whereNow },
+                include: { depreciations: { where: CHARGED }, ...whereNow },
                 orderBy: { created_at: "desc" },
                 ...toSkipTake(query),
             }),
@@ -66,7 +69,7 @@ export const AssetService = {
                         },
                     },
                 },
-                depreciations: { include: { batch: true }, orderBy: { computed_at: "desc" } },
+                depreciations: { where: CHARGED, include: { batch: true }, orderBy: { computed_at: "desc" } },
             },
         });
         if (!asset) throw AppError.notFound("Asset");
@@ -125,7 +128,7 @@ export const AssetService = {
     async remove(id: string) {
         const asset = await prisma.asset.findUnique({
             where: { id },
-            select: { status: true, _count: { select: { depreciations: true } } },
+            select: { status: true, _count: { select: { depreciations: { where: CHARGED } } } },
         });
         if (!asset) throw AppError.notFound("Asset");
         if (asset.status === "DISPOSED") {
@@ -137,7 +140,11 @@ export const AssetService = {
             );
         }
 
-        return prisma.asset.delete({ where: { id } });
+        // Only zero idle markers (where idle counting started) can be left: they go with it.
+        return prisma.$transaction([
+            prisma.assetDepreciation.deleteMany({ where: { asset_id: id } }),
+            prisma.asset.delete({ where: { id } }),
+        ]).then(([, asset]) => asset);
     },
 
     /**

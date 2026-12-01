@@ -7,6 +7,7 @@ import type { ListAssetDepreciationsQuery } from "@validators/asset-depreciation
 export const AssetDepreciationService = {
     async getAll(query: ListAssetDepreciationsQuery) {
         const where = {
+            amount: { gt: 0 }, // a zero idle row only marks where idle counting starts
             ...(query.asset_id !== undefined && { asset_id: query.asset_id }),
             ...(query.batch_id !== undefined && { batch_id: query.batch_id }),
         };
