@@ -1,6 +1,7 @@
 import { Prisma } from "../../prisma/generated/prisma/client";
 import { DAYS_PER_MONTH, lifeDays, nextCharge } from "./asset-charge";
 import { EQUIPMENT_WRITE_OFF } from "./paid-at-create";
+import { farmDay } from "./farm-day";
 
 type Tx = Prisma.TransactionClient;
 const D = (v: Prisma.Decimal | number | null | undefined) => new Prisma.Decimal(v ?? 0);
@@ -14,6 +15,60 @@ export async function assetBook(tx: Tx, asset: { id: string; purchase_cost: Pris
     const charged = D(sum._sum.amount);
     const remaining = Prisma.Decimal.max(D(asset.purchase_cost).minus(charged), 0);
     return { charged, used: D(sum._sum.days), remaining };
+}
+
+export const DAY = 86_400_000;
+/** Farm-day number of an instant (the unit lib/asset-days counts in). */
+export const dayNo = (d: Date) => Math.round(farmDay(d).getTime() / DAY);
+/** The stored label for a farm-day number (UTC midnight, like farmDay). */
+export const dayDate = (n: number) => new Date(n * DAY);
+
+/** How much of each farm day this asset's rows have paid (rows from before day tracking have none). */
+export async function paidByDay(tx: Tx, assetId: string): Promise<Map<number, number>> {
+    const rows = await tx.assetDepreciation.findMany({ where: { asset_id: assetId }, select: { day_shares: true } });
+    const paid = new Map<number, number>();
+    for (const r of rows) {
+        for (const [day, share] of Object.entries((r.day_shares ?? {}) as Record<string, number>)) {
+            paid.set(Number(day), (paid.get(Number(day)) ?? 0) + share);
+        }
+    }
+    return paid;
+}
+
+type Chargeable = { id: string; purchase_cost: Prisma.Decimal; useful_life_months: number };
+
+/** What `shares` (day -> part of the day) cost this asset now, from its history (lib/asset-charge). */
+export async function costOfDays(tx: Tx, asset: Chargeable, shares: Map<number, number>) {
+    const days = [...shares.values()].reduce((a, b) => a + b, 0);
+    const book = await assetBook(tx, asset);
+    const amount = nextCharge({
+        cost: asset.purchase_cost,
+        life: lifeDays(asset.useful_life_months),
+        charged: book.charged,
+        used: book.used,
+        share: D(days),
+    });
+    return { amount, days: Math.round(days * 10_000) / 10_000, day_shares: Object.fromEntries(shares) };
+}
+
+/** Post `days` as idle cost (a row with no batch), each only for what's left unpaid of it, and settle idle
+ *  through `through`. Writes nothing when it all comes to 0 (paid off, or every day already paid). */
+export async function postIdle(tx: Tx, asset: Chargeable, days: number[], paid: Map<number, number>, through: number) {
+    const shares = new Map<number, number>();
+    for (const d of days) {
+        const left = Math.round((1 - (paid.get(d) ?? 0)) * 1e6) / 1e6;
+        if (left > 0) shares.set(d, left);
+    }
+    if (shares.size > 0) {
+        const c = await costOfDays(tx, asset, shares);
+        if (!c.amount.isZero()) {
+            await tx.assetDepreciation.create({
+                data: { asset_id: asset.id, amount: c.amount, days: c.days, day_shares: c.day_shares, period_end: dayDate(through) },
+            });
+            for (const [d, sh] of shares) paid.set(d, (paid.get(d) ?? 0) + sh);
+        }
+    }
+    await tx.asset.update({ where: { id: asset.id }, data: { idle_through: dayDate(through) } });
 }
 
 /**

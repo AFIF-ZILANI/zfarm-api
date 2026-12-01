@@ -2,6 +2,7 @@ import { describe, test, expect, beforeAll, afterAll } from "bun:test";
 import prisma from "@lib/db";
 import { BatchService } from "./batch.service";
 import { StockUnitService } from "./stock-unit.service";
+import { AssetService } from "./asset.service";
 import { houseNumber, sharedWarehouseId, purgeAuditLog, provisionPrinted } from "@lib/test-fixtures";
 
 // Assets charge closing batches by where they sit (house equipment) or farm-wide -- no usage scan.
@@ -174,26 +175,110 @@ describe("AssetDepreciation trigger (batch close)", () => {
         expect(idle._sum.days?.toNumber()).toBe(20);
     });
 
-    test("a SOLD batch is charged at finalize, by where the equipment was when it sold", async () => {
+    test("a SOLD batch is charged at finalize for the days the equipment was there", async () => {
         const house = await mkHouse();
-        const { assetId, unitId } = await mkAsset({ houseId: house });
+        const { assetId, unitId } = await mkAsset({ houseId: house, purchase_date: new Date(Date.now() - 10 * 86400_000) });
         const batch = await mkBatch(house);
+        await backdate(batch, 5);
         await BatchService.close(batch, { status: "SOLD", force: true, recorded_by_id: profileId });
         expect(await rowFor(assetId, batch)).toBeNull();
-        await StockUnitService.relocate(unitId, null, crypto.randomUUID()); // moved out during the settlement window
+        await StockUnitService.relocate(unitId, null, crypto.randomUUID()); // cleared out on sale day
         await BatchService.finalize(batch, profileId);
-        expect((await rowFor(assetId, batch))?.days.toNumber()).toBe(1);
+        expect((await rowFor(assetId, batch))?.days.toNumber()).toBe(5); // 5 days ago to yesterday
     });
 
-    test("equipment moved in after the sale isn't charged to the sold batch", async () => {
+    test("equipment moved in on the sale day pays at most that one day", async () => {
         const house = await mkHouse();
-        const { assetId, unitId } = await mkAsset({ houseId: await mkHouse() });
+        const { assetId, unitId } = await mkAsset({ houseId: await mkHouse(), purchase_date: new Date(Date.now() - 10 * 86400_000) });
         const batch = await mkBatch(house);
+        await backdate(batch, 5);
         await BatchService.close(batch, { status: "SOLD", force: true, recorded_by_id: profileId });
-        await new Promise((r) => setTimeout(r, 5));
         await StockUnitService.relocate(unitId, house, crypto.randomUUID());
         await BatchService.finalize(batch, profileId);
-        expect(await rowFor(assetId, batch)).toBeNull();
+        expect((await rowFor(assetId, batch))?.days.toNumber() ?? 0).toBeLessThanOrEqual(1);
+    });
+
+    test("days posted idle aren't paid again when a batch is entered with a past start date", async () => {
+        const house = await mkHouse();
+        const { assetId } = await mkAsset({ houseId: house, purchase_date: new Date(Date.now() - 20 * 86400_000) });
+        const other = await mkBatch(await mkHouse());
+        await closeBatch(other); // house empty all along: its days go idle
+        const late = await mkBatch(house);
+        await backdate(late, 10); // typed in late
+        await closeBatch(late);
+        const all = await prisma.assetDepreciation.aggregate({ where: { asset_id: assetId }, _sum: { days: true } });
+        expect(all._sum.days?.toNumber()).toBe(21); // 20 days ago through today, each paid once
+    });
+
+    test("switching to whole farm doesn't re-charge days already posted idle", async () => {
+        const { assetId, unitId } = await mkAsset({ houseId: null, purchase_date: new Date(Date.now() - 20 * 86400_000) });
+        void unitId;
+        const running = await mkBatch(await mkHouse());
+        await backdate(running, 20);
+        const other = await mkBatch(await mkHouse());
+        await closeBatch(other); // in the warehouse: its days go idle
+        await prisma.asset.update({ where: { id: assetId }, data: { farm_wide: true } });
+        await closeBatch(running);
+        const all = await prisma.assetDepreciation.aggregate({ where: { asset_id: assetId }, _sum: { days: true } });
+        expect(all._sum.days?.toNumber()).toBeLessThanOrEqual(21);
+    });
+
+    test("a handover on the same day pays that day once", async () => {
+        const house = await mkHouse();
+        const { assetId } = await mkAsset({ houseId: house });
+        const a = await mkBatch(house);
+        await closeBatch(a);
+        const b = await mkBatch(house); // moves in the day a left
+        await closeBatch(b);
+        const all = await prisma.assetDepreciation.aggregate({ where: { asset_id: assetId }, _sum: { days: true } });
+        expect(all._sum.days?.toNumber()).toBe(2); // yesterday (bought, idle) + today, once
+    });
+
+    test("an older batch finalising after a newer close still pays its days", async () => {
+        const house = await mkHouse();
+        const { assetId } = await mkAsset({ houseId: house, purchase_date: new Date(Date.now() - 10 * 86400_000) });
+        const a = await mkBatch(house);
+        await backdate(a, 10);
+        await BatchService.close(a, { status: "SOLD", force: true, recorded_by_id: profileId });
+        await closeBatch(await mkBatch(await mkHouse())); // a newer batch elsewhere closes first
+        await BatchService.finalize(a, profileId);
+        expect((await rowFor(assetId, a))?.days.toNumber()).toBe(11);
+    });
+
+    test("retiring keeps the days a batch already used it; time put away is idle when it comes back", async () => {
+        const house = await mkHouse();
+        const { assetId } = await mkAsset({ houseId: house, purchase_date: new Date(Date.now() - 10 * 86400_000) });
+        const batch = await mkBatch(house);
+        await backdate(batch, 10);
+        await AssetService.setStatus(assetId, "RETIRED", profileId);
+        await prisma.asset.update({ where: { id: assetId }, data: { retired_at: new Date(Date.now() - 4 * 86400_000) } });
+        await closeBatch(batch);
+        expect((await rowFor(assetId, batch))?.days.toNumber()).toBe(6); // 10 days ago to 5 days ago
+        await AssetService.setStatus(assetId, "ACTIVE", profileId);
+        const idle = await prisma.assetDepreciation.aggregate({ where: { asset_id: assetId, batch_id: null }, _sum: { days: true } });
+        expect(idle._sum.days?.toNumber()).toBe(4); // 4 days ago to yesterday, put away
+    });
+
+    test("equipment registered with an old purchase date starts idle counting from registration", async () => {
+        const house = await mkHouse();
+        const [unit] = await provisionPrinted(1);
+        unitIds.push(unit!.id);
+        const pi = await prisma.purchaseItem.create({
+            data: { purchase_id: purchaseId, item_id: itemId, quantity: 1, unit: "UNIT", base_quantity: 1, unit_price: 10000, total_price: 10000 },
+        });
+        await StockUnitService.bind(unit!.id, { purchase_item_id: pi.id });
+        await StockUnitService.relocate(unit!.id, house, crypto.randomUUID());
+        const asset = await AssetService.create({
+            stock_unit_id: unit!.id,
+            name: "Old heater",
+            purchase_cost: 10000,
+            purchase_date: new Date(Date.now() - 300 * 86400_000),
+            useful_life_months: 20,
+        });
+        assetIds.push(asset.id);
+        await closeBatch(await mkBatch(await mkHouse()));
+        const idle = await prisma.assetDepreciation.aggregate({ where: { asset_id: asset.id, batch_id: null }, _sum: { days: true } });
+        expect(idle._sum.days?.toNumber() ?? 0).toBeLessThanOrEqual(1);
     });
 
     test("a batch in another house is not charged", async () => {

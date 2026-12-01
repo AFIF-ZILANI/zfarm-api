@@ -42,33 +42,40 @@ function runningOn(day: number, spans: Map<string, Span>): string[] {
 
 type Common = { from: number; to: number; farmWide: boolean; moves: Move[]; arrivals: Arrival[]; spans: Map<string, Span> };
 
-/** Day-equivalents `batch` owes over [from, to]: house equipment 1 per day it held the equipment's house,
- *  farm-wide 1/n per day it ran, n = batches running that day. */
-export function batchDays(i: Common & { batch: string }): number {
-    let days = 0;
-    for (let d = i.from; d <= i.to; d++) {
+/** How much of each day `batch` owes over [from, to]: house equipment 1 for each day it held the equipment's
+ *  house, farm-wide 1/n for each day it ran (n = batches running that day). `paid` = what earlier rows already
+ *  paid of each day: a day is never paid past 1 in total, whatever order batches close in or whatever changed
+ *  since (a backdated batch, a whole-farm switch, a same-day handover). `before` = first day not charged
+ *  (an asset retired that day). */
+export function batchShares(i: Common & { batch: string; paid?: Map<number, number>; before?: number }): Map<number, number> {
+    const out = new Map<number, number>();
+    const to = i.before === undefined ? i.to : Math.min(i.to, i.before - 1);
+    for (let d = i.from; d <= to; d++) {
+        let want = 0;
         if (i.farmWide) {
             const running = runningOn(d, i.spans);
-            if (running.includes(i.batch)) days += 1 / running.length;
+            if (running.includes(i.batch)) want = 1 / running.length;
         } else {
             const house = houseOn(i.moves, d);
-            if (house !== null && occupantOn(house, d, i.arrivals, i.spans) === i.batch) days += 1;
+            if (house !== null && occupantOn(house, d, i.arrivals, i.spans) === i.batch) want = 1;
         }
+        const share = Math.round(Math.min(want, 1 - (i.paid?.get(d) ?? 0)) * 1e6) / 1e6;
+        if (share > 0) out.set(d, share);
     }
-    return Math.round(days * 10_000) / 10_000;
+    return out;
 }
 
 /** Days in [from, to] no batch used the equipment: house equipment in the warehouse or in an empty house;
  *  farm-wide with no batch running. */
-export function idleDays(i: Common): number {
-    let days = 0;
+export function unoccupiedDays(i: Common): number[] {
+    const out: number[] = [];
     for (let d = i.from; d <= i.to; d++) {
         if (i.farmWide) {
-            if (runningOn(d, i.spans).length === 0) days += 1;
+            if (runningOn(d, i.spans).length === 0) out.push(d);
         } else {
             const house = houseOn(i.moves, d);
-            if (house === null || occupantOn(house, d, i.arrivals, i.spans) === null) days += 1;
+            if (house === null || occupantOn(house, d, i.arrivals, i.spans) === null) out.push(d);
         }
     }
-    return days;
+    return out;
 }

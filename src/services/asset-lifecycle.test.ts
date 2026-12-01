@@ -178,16 +178,6 @@ describe("Asset lifecycle", () => {
             await expect(AssetService.setStatus(a.id, "RETIRED", actorId)).rejects.toMatchObject({ status: 409 });
         });
 
-        test("the zero idle marker from the upgrade is invisible and doesn't block deleting", async () => {
-            const a = await mkAsset();
-            await prisma.assetDepreciation.create({
-                data: { asset_id: a.id, amount: 0, days: 0, period_end: new Date() },
-            });
-            expect((await AssetService.getById(a.id)).depreciations.length).toBe(0);
-            await AssetService.remove(a.id);
-            expect(await prisma.asset.findUnique({ where: { id: a.id } })).toBeNull();
-        });
-
         test("a disposed asset can't be deleted (its write-off points at it)", async () => {
             const a = await mkAsset();
             await AssetService.setStatus(a.id, "DISPOSED", actorId);
