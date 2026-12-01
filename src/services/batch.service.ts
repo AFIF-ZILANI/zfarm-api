@@ -12,8 +12,8 @@ import type {
 } from "@validators/batch.validator";
 import { markEmptiedHousesCleaning } from "@lib/house-turnaround";
 import { farmDay } from "@lib/farm-day";
-import { assetBook } from "@lib/asset-book";
-import { nextCharge } from "@lib/asset-charge";
+import { costOfDays, dayNo, paidByDay, postIdle } from "@lib/asset-book";
+import { batchShares, unoccupiedDays, type Arrival, type Move, type Span } from "@lib/asset-days";
 import { getSettlementDays } from "@services/farm-settings.service";
 
 const include = { houseBalances: { include: { house: true } } } as const;
@@ -221,7 +221,7 @@ export const BatchService = {
             if (data.status === "CLOSED") await chargeDepreciation(tx, id);
 
             return closed;
-        });
+        }, CHARGE_TX);
     },
 
     /** SOLD -> CLOSED: the settlement window ends and the batch's books are final (see assertBatchOpen). */
@@ -251,7 +251,7 @@ export const BatchService = {
                     after: { status: "CLOSED" },
                 });
             return tx.batches.findUniqueOrThrow({ where: { id }, include });
-        });
+        }, CHARGE_TX);
     },
 
     /** Finalise every SOLD batch whose settlement window has passed. Run by the background scan loop. */
@@ -266,32 +266,33 @@ export const BatchService = {
     },
 };
 
+/** Closing charges every active asset (a few queries each): more room than the 5s default. */
+const CHARGE_TX = { timeout: 30_000 };
+
 /**
- * Charge equipment depreciation to a batch whose books are closing. No usage scan is needed:
- *  - house equipment: every ACTIVE asset whose unit sits in a house this batch used, share 1;
- *  - farm-wide (generator, pump): every ACTIVE farm-wide asset, split across the batches running
- *    when this one ended, share 1/n.
- * Only assets bought by the batch's end. The amount comes from the asset's history (lib/asset-charge),
- * so a paid-off asset charges nothing and a life change re-spreads what's left. Upserted with
- * update:{} so a retry never double-charges, and a closed batch's row is never rewritten.
- * Location = the unit's house as of the batch's end, so a SOLD batch's settlement window doesn't move it.
- * ponytail: a move between houses during the batch isn't followed, only where it stood at the end.
+ * Charge equipment to a batch whose books are closing, by the day (life is in months, lib/asset-days):
+ *  - house equipment: each farm day of the batch's run that it occupied the house the unit sat in;
+ *  - farm-wide (generator, pump): 1/n of each day it ran, n = batches running that day.
+ * Each row records the days it paid, and a day is never paid past 1 across all rows -- so closes in any
+ * order, a batch typed in late, a whole-farm switch or a same-day handover can't charge a day twice.
+ * Then idle cost for every ACTIVE asset: days since its idle cursor up to this batch's end that no batch
+ * used, as one row with no batch (a farm-level cost); the cursor moves to this end day either way.
+ * RETIRED assets still pay for the days before they were put away (no idle while away).
+ * Only assets with a live unit, bought by the batch's end. Amounts come from the asset's history
+ * (lib/asset-charge): a paid-off asset charges nothing, a life change re-spreads what's left.
+ * ponytail: loads every batch and house arrival on the farm per close -- dozens of rows at farm scale.
  */
 async function chargeDepreciation(tx: Prisma.TransactionClient, id: string) {
-    const batch = await tx.batches.findUniqueOrThrow({ where: { id }, select: { actual_end_date: true } });
+    const batch = await tx.batches.findUniqueOrThrow({
+        where: { id },
+        select: { starting_date: true, actual_end_date: true },
+    });
     const end = batch.actual_end_date ?? new Date();
 
-    const placements = await tx.batchHouseAllocation.findMany({
-        where: { batch_id: id, to_house_id: { not: null } },
-        select: { to_house_id: true },
-        distinct: ["to_house_id"],
-    });
-    const houses = placements.map((p) => p.to_house_id).filter((v): v is string => v !== null);
-
-    // Lock every asset this batch could charge, in id order, so a dispose or another batch closing at
-    // the same moment waits and then sees this charge (no paying past the cost, no write-off on top).
+    // Lock every asset this close could charge, in id order, so a dispose or another batch closing at the
+    // same moment waits and then sees this charge (no paying past the cost, no write-off on top).
     const lockable = await tx.asset.findMany({
-        where: { status: "ACTIVE", purchase_date: { lte: end } },
+        where: { status: { in: ["ACTIVE", "RETIRED"] }, purchase_date: { lte: end } },
         select: { id: true },
         orderBy: { id: "asc" },
     });
@@ -299,60 +300,74 @@ async function chargeDepreciation(tx: Prisma.TransactionClient, id: string) {
     await tx.$queryRaw`SELECT id FROM "Asset" WHERE id = ANY(${lockable.map((a) => a.id)}) ORDER BY id FOR UPDATE`;
 
     // Re-read under the lock. A unit already disposed or used up is gone, whatever its asset row says.
-    // Location is where the unit was when the batch ended, not when its books close days later.
-    const candidates = await tx.asset.findMany({
+    // Location per day = where the unit stood at the end of that day (lib/asset-days).
+    const assets = await tx.asset.findMany({
         where: {
             id: { in: lockable.map((a) => a.id) },
-            status: "ACTIVE",
+            status: { in: ["ACTIVE", "RETIRED"] },
             stock_unit: { status: { in: ["BOUND", "IN_USE"] } },
         },
         include: {
             stock_unit: {
                 select: {
-                    houseAllocations: {
-                        where: { occurred_at: { lte: end } },
-                        orderBy: { occurred_at: "desc" },
-                        take: 1,
-                        select: { house_id: true },
-                    },
+                    houseAllocations: { orderBy: { occurred_at: "asc" }, select: { house_id: true, occurred_at: true } },
                 },
             },
         },
     });
-    const inBatchHouse = (a: (typeof candidates)[number]) => {
-        const here = a.stock_unit.houseAllocations[0]?.house_id;
-        return here != null && houses.includes(here);
-    };
-    const farmWide = candidates.filter((a) => a.farm_wide);
-    const houseAssets = candidates.filter((a) => !a.farm_wide && inBatchHouse(a));
-    if (farmWide.length === 0 && houseAssets.length === 0) return;
+    if (assets.length === 0) return;
 
-    let farmShare = new Prisma.Decimal(1);
-    if (farmWide.length > 0) {
-        const running = await tx.batches.count({
-            where: { starting_date: { lte: end }, OR: [{ actual_end_date: null }, { actual_end_date: { gte: end } }] },
-        });
-        farmShare = new Prisma.Decimal(1).dividedBy(Math.max(running, 1)).toDecimalPlaces(4);
-    }
+    const [batches, allocations] = await Promise.all([
+        tx.batches.findMany({ select: { id: true, starting_date: true, actual_end_date: true } }),
+        tx.batchHouseAllocation.findMany({
+            where: { to_house_id: { not: null } },
+            select: { batch_id: true, to_house_id: true, occurred_at: true, reason: true },
+        }),
+    ]);
+    const spans = new Map<string, Span>(
+        batches.map((b) => [b.id, { start: dayNo(b.starting_date), end: b.actual_end_date ? dayNo(b.actual_end_date) : null }]),
+    );
+    // Placement (INITIAL) counts from the batch's starting date, however late it was typed in.
+    const arrivals: Arrival[] = allocations.map((a) => ({
+        batch: a.batch_id,
+        house: a.to_house_id!,
+        day: a.reason === "INITIAL" ? (spans.get(a.batch_id)?.start ?? dayNo(a.occurred_at)) : dayNo(a.occurred_at),
+        at: a.occurred_at.getTime(),
+    }));
+    const startDay = dayNo(batch.starting_date);
+    const endDay = dayNo(end);
 
-    const charges = [
-        ...houseAssets.map((a) => ({ asset: a, share: new Prisma.Decimal(1) })),
-        ...farmWide.map((a) => ({ asset: a, share: farmShare })),
-    ];
-    for (const { asset, share } of charges) {
-        const book = await assetBook(tx, asset);
-        const amount = nextCharge({
-            cost: asset.purchase_cost,
-            life: asset.useful_life_batches,
-            charged: book.charged,
-            used: book.used,
-            share,
+    for (const asset of assets) {
+        const moves: Move[] = asset.stock_unit.houseAllocations.map((m) => ({ day: dayNo(m.occurred_at), house: m.house_id }));
+        const common = { farmWide: asset.farm_wide, moves, arrivals, spans };
+        const boughtDay = dayNo(asset.purchase_date);
+        // Retired with no date on record = put away all along: nothing to charge.
+        if (asset.status === "RETIRED" && !asset.retired_at) continue;
+        const paid = await paidByDay(tx, asset.id);
+
+        const shares = batchShares({
+            ...common,
+            batch: id,
+            from: Math.max(startDay, boughtDay),
+            to: endDay,
+            paid,
+            ...(asset.retired_at && { before: dayNo(asset.retired_at) }),
         });
-        if (amount.isZero()) continue;
-        await tx.assetDepreciation.upsert({
-            where: { asset_id_batch_id: { asset_id: asset.id, batch_id: id } },
-            create: { asset_id: asset.id, batch_id: id, amount, share },
-            update: {},
-        });
+        if (shares.size > 0) {
+            const c = await costOfDays(tx, asset, shares);
+            if (!c.amount.isZero()) {
+                await tx.assetDepreciation.upsert({
+                    where: { asset_id_batch_id: { asset_id: asset.id, batch_id: id } },
+                    create: { asset_id: asset.id, batch_id: id, amount: c.amount, days: c.days, day_shares: c.day_shares },
+                    update: {},
+                });
+                for (const [d, sh] of shares) paid.set(d, (paid.get(d) ?? 0) + sh);
+            }
+        }
+
+        if (asset.status !== "ACTIVE") continue;
+        const from = Math.max(asset.idle_through ? dayNo(asset.idle_through) + 1 : boughtDay, boughtDay);
+        if (from > endDay) continue;
+        await postIdle(tx, asset, unoccupiedDays({ ...common, from, to: endDay }), paid, endDay);
     }
 }

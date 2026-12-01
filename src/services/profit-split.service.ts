@@ -379,7 +379,7 @@ async function profitShown(batch_id: string, expected: number) {
  * entered, not the date on them, so a back-dated one still shows once. */
 async function notInBatches(since: Date | null) {
     const from = since ?? new Date(0);
-    const [months, written, capital] = await Promise.all([
+    const [months, written, capital, idle] = await Promise.all([
         SharedCostService.byMonth(),
         prisma.stockLedger.findMany({
             where: {
@@ -393,6 +393,11 @@ async function notInBatches(since: Date | null) {
             where: { cost_type: "SHARED_CAPITAL", created_at: { gte: from } },
             _sum: { amount: true },
         }),
+        // Equipment idle cost (days no batch used it) is on no batch either.
+        prisma.assetDepreciation.aggregate({
+            where: { batch_id: null, computed_at: { gte: from } },
+            _sum: { amount: true },
+        }),
     ]);
     const avg = await getItemAvgCosts([...new Set(written.map((w) => w.item_id))]);
     const shared = months
@@ -401,7 +406,7 @@ async function notInBatches(since: Date | null) {
         .filter((e) => e.created_at >= from)
         .reduce((t, e) => t.plus(e.amount), D(0));
     const lost = written.reduce((t, w) => t.plus(w.quantity.times(avg.get(w.item_id) ?? 0)), D(0));
-    const cap = D(capital._sum.amount);
+    const cap = D(capital._sum.amount).plus(D(idle._sum.amount));
     return {
         since,
         shared_no_birds: shared.toFixed(2),

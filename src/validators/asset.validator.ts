@@ -10,23 +10,25 @@ export const createAssetSchema = z.object({
         .number({ message: "Enter what the asset cost" })
         .positive("Cost must be more than ৳0"),
     purchase_date: z.coerce.date({ message: "Enter the purchase date" }),
-    useful_life_batches: z.coerce
-        .number({ message: "Enter the useful life in batches" })
-        .int("Useful life must be a whole number of batches")
-        .positive("Useful life must be at least 1 batch"),
+    useful_life_months: z.coerce
+        .number({ message: "Enter the expected life in months" })
+        .int("Use a whole number of months")
+        .positive("Life must be at least 1 month")
+        .max(600, "That's more than 50 years. Check the number"),
     farm_wide: z.boolean().optional(),
 });
 
 export const updateAssetSchema = z
     .object({
-        useful_life_batches: z.coerce
-            .number({ message: "Enter the useful life in batches" })
-            .int("Useful life must be a whole number of batches")
-            .positive("Useful life must be at least 1 batch")
+        useful_life_months: z.coerce
+            .number({ message: "Enter the expected life in months" })
+            .int("Use a whole number of months")
+            .positive("Life must be at least 1 month")
+            .max(600, "That's more than 50 years. Check the number")
             .optional(),
         farm_wide: z.boolean().optional(),
     })
-    .refine((v) => v.useful_life_batches !== undefined || v.farm_wide !== undefined, {
+    .refine((v) => v.useful_life_months !== undefined || v.farm_wide !== undefined, {
         message: "Nothing to change",
     });
 

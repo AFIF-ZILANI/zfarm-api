@@ -5,7 +5,7 @@ import { StockUnitService } from "./stock-unit.service";
 import { boundStockUnit, removeBoundStockUnit, provisionPrinted } from "@lib/test-fixtures";
 import { getDefaultActorId } from "@lib/current-actor";
 import { FinanceService } from "./finance.service";
-import { checkExpensePaid } from "./expense.service";
+import { checkExpensePaid, ExpenseService } from "./expense.service";
 
 // Create / edit / retire / dispose an asset, and the book figures the web shows.
 let actorId: string;
@@ -27,14 +27,14 @@ async function mkAsset(extra: { farm_wide?: boolean; unitId?: string } = {}) {
         name: "Generator",
         purchase_cost: 10000,
         purchase_date: new Date(),
-        useful_life_batches: 20,
+        useful_life_months: 20,
         ...(extra.farm_wide !== undefined && { farm_wide: extra.farm_wide }),
     });
     assetIds.push(a.id);
     return a;
 }
 
-/** Pretend the asset was already charged: `n` closed batches at `amount` each, share 1. */
+/** Pretend the asset was already charged: `n` closed batches of a month each, at `amount` each. */
 async function charge(assetId: string, n: number, amount = 500) {
     for (let i = 0; i < n; i++) {
         const b = await prisma.batches.create({
@@ -46,7 +46,7 @@ async function charge(assetId: string, n: number, amount = 500) {
             },
         });
         batchIds.push(b.id);
-        await prisma.assetDepreciation.create({ data: { asset_id: assetId, batch_id: b.id, amount, share: 1 } });
+        await prisma.assetDepreciation.create({ data: { asset_id: assetId, batch_id: b.id, amount, days: 30.4375 } });
     }
 }
 
@@ -75,8 +75,8 @@ describe("Asset lifecycle", () => {
         test("update changes the life when it is above batches used", async () => {
             const a = await mkAsset();
             await charge(a.id, 6);
-            const updated = await AssetService.update(a.id, { useful_life_batches: 25 });
-            expect(updated.useful_life_batches).toBe(25);
+            const updated = await AssetService.update(a.id, { useful_life_months: 25 });
+            expect(updated.useful_life_months).toBe(25);
         });
 
         test("update can switch farm_wide", async () => {
@@ -87,24 +87,24 @@ describe("Asset lifecycle", () => {
         test("update refuses a life at or below batches used", async () => {
             const a = await mkAsset();
             await charge(a.id, 6);
-            await expect(AssetService.update(a.id, { useful_life_batches: 6 })).rejects.toMatchObject({
+            await expect(AssetService.update(a.id, { useful_life_months: 6 })).rejects.toMatchObject({
                 status: 409,
-                message: "This asset has already been charged to 6 batches. Its life must be more than 6.",
+                message: "This asset has already used 6 months of its life, so its life must be at least 7 months.",
             });
         });
 
-        test("the refusal says 'batch' for one", async () => {
+        test("the refusal says 'month' for one", async () => {
             const a = await mkAsset();
             await charge(a.id, 1);
-            await expect(AssetService.update(a.id, { useful_life_batches: 1 })).rejects.toMatchObject({
-                message: "This asset has already been charged to 1 batch. Its life must be more than 1.",
+            await expect(AssetService.update(a.id, { useful_life_months: 1 })).rejects.toMatchObject({
+                message: "This asset has already used 1 month of its life, so its life must be at least 2 months.",
             });
         });
 
         test("update of a disposed asset is refused", async () => {
             const a = await mkAsset();
             await AssetService.setStatus(a.id, "DISPOSED", actorId);
-            await expect(AssetService.update(a.id, { useful_life_batches: 30 })).rejects.toMatchObject({ status: 409 });
+            await expect(AssetService.update(a.id, { useful_life_months: 30 })).rejects.toMatchObject({ status: 409 });
         });
     });
 
@@ -178,6 +178,22 @@ describe("Asset lifecycle", () => {
             await expect(AssetService.setStatus(a.id, "RETIRED", actorId)).rejects.toMatchObject({ status: 409 });
         });
 
+        test("a disposed asset can't be deleted (its write-off points at it)", async () => {
+            const a = await mkAsset();
+            await AssetService.setStatus(a.id, "DISPOSED", actorId);
+            await expect(AssetService.remove(a.id)).rejects.toMatchObject({ status: 409 });
+        });
+
+        test("a write-off isn't counted as paid in the expense summary: no money moved", async () => {
+            const before = await ExpenseService.summary({ category: "EQUIPMENT_WRITE_OFF" } as never);
+            const a = await mkAsset();
+            await AssetService.setStatus(a.id, "DISPOSED", actorId);
+            const after = await ExpenseService.summary({ category: "EQUIPMENT_WRITE_OFF" } as never);
+            expect(after.total - before.total).toBe(10000);
+            expect(after.paid - before.paid).toBe(0);
+            expect(after.unpaid - before.unpaid).toBe(0);
+        });
+
         test("retire writes nothing off and can be re-activated", async () => {
             const a = await mkAsset();
             await AssetService.setStatus(a.id, "RETIRED", actorId);
@@ -191,7 +207,14 @@ describe("Asset lifecycle", () => {
             const a = await mkAsset();
             await charge(a.id, 1);
             const found = await AssetService.getById(a.id);
-            expect(found.book).toEqual({ charged: "500.00", remaining: "9500.00", used: "1", paid_off: false, per_batch: "500.00" });
+            expect(found.book).toEqual({
+                charged: "500.00",
+                remaining: "9500.00",
+                idle: "0.00",
+                used_months: "1",
+                paid_off: false,
+                per_month: "500.00",
+            });
         });
 
         test("getAll returns the same figures and flags a paid-off asset", async () => {
@@ -199,7 +222,14 @@ describe("Asset lifecycle", () => {
             await charge(a.id, 20);
             const { assets } = await AssetService.getAll({ page: 1, limit: 200 });
             const row = assets.find((x) => x.id === a.id);
-            expect(row?.book).toEqual({ charged: "10000.00", remaining: "0.00", used: "20", paid_off: true, per_batch: "0.00" });
+            expect(row?.book).toEqual({
+                charged: "10000.00",
+                remaining: "0.00",
+                idle: "0.00",
+                used_months: "20",
+                paid_off: true,
+                per_month: "0.00",
+            });
         });
 
         test("a stock unit read carries its purchase date for the asset form", async () => {
