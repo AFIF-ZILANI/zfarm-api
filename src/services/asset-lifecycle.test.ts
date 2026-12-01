@@ -11,6 +11,7 @@ let batchIds: string[] = [];
 const assetIds: string[] = [];
 const unitIds: string[] = [];
 const fixtures: Awaited<ReturnType<typeof boundStockUnit>>[] = [];
+const houseIds: string[] = [];
 
 async function mkAsset(extra: { farm_wide?: boolean; unitId?: string } = {}) {
     let unitId = extra.unitId;
@@ -58,6 +59,7 @@ describe("Asset lifecycle", () => {
         await prisma.asset.deleteMany({ where: { id: { in: assetIds } } });
         await prisma.stockUnit.deleteMany({ where: { id: { in: unitIds } } });
         for (const f of fixtures) await removeBoundStockUnit(f);
+        await prisma.houses.deleteMany({ where: { id: { in: houseIds } } });
         await prisma.batches.deleteMany({ where: { id: { in: batchIds } } });
         batchIds = [];
     });
@@ -146,7 +148,7 @@ describe("Asset lifecycle", () => {
             const a = await mkAsset();
             await charge(a.id, 1);
             const found = await AssetService.getById(a.id);
-            expect(found.book).toEqual({ charged: "500.00", remaining: "9500.00", used: "1", paid_off: false });
+            expect(found.book).toEqual({ charged: "500.00", remaining: "9500.00", used: "1", paid_off: false, per_batch: "500.00" });
         });
 
         test("getAll returns the same figures and flags a paid-off asset", async () => {
@@ -154,7 +156,7 @@ describe("Asset lifecycle", () => {
             await charge(a.id, 20);
             const { assets } = await AssetService.getAll({ page: 1, limit: 200 });
             const row = assets.find((x) => x.id === a.id);
-            expect(row?.book).toEqual({ charged: "10000.00", remaining: "0.00", used: "20", paid_off: true });
+            expect(row?.book).toEqual({ charged: "10000.00", remaining: "0.00", used: "20", paid_off: true, per_batch: "0.00" });
         });
 
         test("a stock unit read carries its purchase date for the asset form", async () => {
@@ -163,5 +165,21 @@ describe("Asset lifecycle", () => {
             const unit = await StockUnitService.getById(f.unitId);
             expect(unit.purchase_item?.purchase?.purchase_date).toBeInstanceOf(Date);
         });
+        test("asset reads say which house the equipment is in", async () => {
+        const f = await boundStockUnit(actorId);
+        fixtures.push(f);
+        const house = await prisma.houses.create({ data: { name: "Brooder A", type: "BROODER", number: 1_000_000 + Math.floor(Math.random() * 1e9) } });
+        houseIds.push(house.id);
+        await StockUnitService.relocate(f.unitId, house.id, crypto.randomUUID());
+        const a = await mkAsset({ unitId: f.unitId });
+        expect((await AssetService.getById(a.id)).house).toEqual({ id: house.id, name: "Brooder A" });
+        const { assets } = await AssetService.getAll({ page: 1, limit: 200 });
+        expect(assets.find((x) => x.id === a.id)?.house?.name).toBe("Brooder A");
+    });
+
+    test("an asset in the warehouse has no house", async () => {
+        const a = await mkAsset();
+        expect((await AssetService.getById(a.id)).house).toBeNull();
+    });
     });
 });

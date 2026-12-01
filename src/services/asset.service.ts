@@ -5,31 +5,61 @@ import { toSkipTake, buildMeta } from "@lib/pagination";
 import type { CreateAssetInput, ListAssetsQuery, UpdateAssetInput } from "@validators/asset.validator";
 import { assetBook, bookFigures, writeOffAsset } from "@lib/asset-book";
 
+// Where the equipment sits now = its unit's latest move (null house = back in the warehouse).
+const whereNow = {
+    stock_unit: {
+        select: {
+            id: true,
+            purchase_item: { select: { item: { select: { name: true } } } },
+            houseAllocations: {
+                orderBy: { occurred_at: "desc" as const },
+                take: 1,
+                select: { house: { select: { id: true, name: true } } },
+            },
+        },
+    },
+};
+
+type WithUnit = { stock_unit: { houseAllocations: { house: { id: string; name: string } | null }[] } };
+const houseOf = (a: WithUnit) => a.stock_unit.houseAllocations[0]?.house ?? null;
+
 export const AssetService = {
     async getAll(query: ListAssetsQuery) {
         const where = { ...(query.status !== undefined && { status: query.status }) };
         const [assets, total] = await Promise.all([
             prisma.asset.findMany({
                 where,
-                include: { depreciations: true },
+                include: { depreciations: true, ...whereNow },
                 orderBy: { created_at: "desc" },
                 ...toSkipTake(query),
             }),
             prisma.asset.count({ where }),
         ]);
-        return { assets: assets.map((a) => ({ ...a, book: bookFigures(a) })), meta: buildMeta(total, query) };
+        return {
+            assets: assets.map((a) => ({ ...a, book: bookFigures(a), house: houseOf(a) })),
+            meta: buildMeta(total, query),
+        };
     },
 
     async getById(id: string) {
         const asset = await prisma.asset.findUnique({
             where: { id },
             include: {
-                stock_unit: true,
-                depreciations: { include: { batch: true } },
+                stock_unit: {
+                    include: {
+                        purchase_item: { select: { item: { select: { name: true } } } },
+                        houseAllocations: {
+                            orderBy: { occurred_at: "desc" },
+                            take: 1,
+                            select: { house: { select: { id: true, name: true } } },
+                        },
+                    },
+                },
+                depreciations: { include: { batch: true }, orderBy: { computed_at: "desc" } },
             },
         });
         if (!asset) throw AppError.notFound("Asset");
-        return { ...asset, book: bookFigures(asset) };
+        return { ...asset, book: bookFigures(asset), house: houseOf(asset) };
     },
 
     async create(data: CreateAssetInput) {

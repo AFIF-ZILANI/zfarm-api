@@ -1,4 +1,5 @@
 import { Prisma } from "../../prisma/generated/prisma/client";
+import { nextCharge } from "./asset-charge";
 
 type Tx = Prisma.TransactionClient;
 const D = (v: Prisma.Decimal | number | null | undefined) => new Prisma.Decimal(v ?? 0);
@@ -42,7 +43,11 @@ export async function writeOffAsset(tx: Tx, assetId: string, actorId: string) {
 }
 
 /** The figures the web shows, from rows already loaded (no query per asset). Money at 2 dp, batches trimmed. */
-export function bookFigures(asset: { purchase_cost: Prisma.Decimal; depreciations: { amount: Prisma.Decimal; share: Prisma.Decimal }[] }) {
+export function bookFigures(asset: {
+    purchase_cost: Prisma.Decimal;
+    useful_life_batches: number;
+    depreciations: { amount: Prisma.Decimal; share: Prisma.Decimal }[];
+}) {
     const charged = asset.depreciations.reduce((t, d) => t.plus(d.amount), D(0));
     const used = asset.depreciations.reduce((t, d) => t.plus(d.share), D(0));
     const remaining = Prisma.Decimal.max(D(asset.purchase_cost).minus(charged), 0);
@@ -51,5 +56,13 @@ export function bookFigures(asset: { purchase_cost: Prisma.Decimal; depreciation
         remaining: remaining.toFixed(2),
         used: used.toDecimalPlaces(2).toString(),
         paid_off: remaining.isZero(),
+        // What the next batch pays for a full share (farm-wide splits it across the batches running).
+        per_batch: nextCharge({
+            cost: D(asset.purchase_cost),
+            life: asset.useful_life_batches,
+            charged,
+            used,
+            share: D(1),
+        }).toFixed(2),
     };
 }
