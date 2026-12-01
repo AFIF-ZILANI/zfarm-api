@@ -140,39 +140,45 @@ describe("AssetDepreciation trigger (batch close)", () => {
         await prisma.profiles.delete({ where: { id: profileId } });
     });
 
-    test("house equipment charges the days the batch was in its house, no scan", async () => {
+    test("house equipment charges the days the batch was in its house, plus the empty days before it, no scan", async () => {
         const house = await mkHouse();
         const { assetId } = await mkAsset({ houseId: house, purchase_date: new Date(Date.now() - 20 * 86400_000) });
         const batch = await mkBatch(house);
         await backdate(batch, 10);
         await closeBatch(batch);
         const row = await rowFor(assetId, batch);
-        expect(row?.days.toNumber()).toBe(11); // 10 days ago through today, both counted
-        expect(row?.amount.toNumber()).toBe(firstCharge(11));
+        expect(row?.days.toNumber()).toBe(21); // empty 20-11 days ago (getting ready) + its own 11 days
+        expect(row?.amount.toNumber()).toBe(firstCharge(21));
     });
 
-    test("days before the batch, with the house empty, are posted as idle cost on no batch", async () => {
+    test("a long empty spell: the 30 days before the batch arrived are its, older days are idle", async () => {
         const house = await mkHouse();
-        const { assetId } = await mkAsset({ houseId: house, purchase_date: new Date(Date.now() - 30 * 86400_000) });
+        const { assetId } = await mkAsset({ houseId: house, purchase_date: new Date(Date.now() - 50 * 86400_000) });
         const batch = await mkBatch(house);
         await backdate(batch, 10);
         await closeBatch(batch);
+        expect((await rowFor(assetId, batch))?.days.toNumber()).toBe(41); // 30 empty + its own 11
         const idle = await prisma.assetDepreciation.findMany({ where: { asset_id: assetId, batch_id: null } });
         expect(idle.length).toBe(1);
-        expect(idle[0]!.days.toNumber()).toBe(20); // 30 days ago through 11 days ago
-        expect(idle[0]!.period_end).toBeInstanceOf(Date);
+        expect(idle[0]!.days.toNumber()).toBe(10); // 50-41 days ago
+    });
+
+    test("an empty spell no batch has claimed yet isn't idle until 30 days have passed", async () => {
+        const house = await mkHouse();
+        const { assetId } = await mkAsset({ houseId: house, purchase_date: new Date(Date.now() - 20 * 86400_000) });
+        await closeBatch(await mkBatch(await mkHouse()));
+        expect(await prisma.assetDepreciation.count({ where: { asset_id: assetId } })).toBe(0);
     });
 
     test("idle days are posted once: the next close starts after them", async () => {
         const house = await mkHouse();
-        const { assetId } = await mkAsset({ houseId: house, purchase_date: new Date(Date.now() - 30 * 86400_000) });
+        const { assetId } = await mkAsset({ houseId: house, purchase_date: new Date(Date.now() - 60 * 86400_000) });
         const first = await mkBatch(house);
         await backdate(first, 10);
         await closeBatch(first);
-        const second = await mkBatch(await mkHouse());
-        await closeBatch(second);
+        await closeBatch(await mkBatch(await mkHouse()));
         const idle = await prisma.assetDepreciation.aggregate({ where: { asset_id: assetId, batch_id: null }, _sum: { days: true } });
-        expect(idle._sum.days?.toNumber()).toBe(20);
+        expect(idle._sum.days?.toNumber()).toBe(20); // 60-41 days ago; the 30 after went to the batch
     });
 
     test("a SOLD batch is charged at finalize for the days the equipment was there", async () => {
@@ -184,7 +190,7 @@ describe("AssetDepreciation trigger (batch close)", () => {
         expect(await rowFor(assetId, batch)).toBeNull();
         await StockUnitService.relocate(unitId, null, crypto.randomUUID()); // cleared out on sale day
         await BatchService.finalize(batch, profileId);
-        expect((await rowFor(assetId, batch))?.days.toNumber()).toBe(5); // 5 days ago to yesterday
+        expect((await rowFor(assetId, batch))?.days.toNumber()).toBe(10); // 5 empty days before it + 5 days ago to yesterday
     });
 
     test("equipment moved in on the sale day pays at most that one day", async () => {
@@ -341,9 +347,9 @@ describe("AssetDepreciation trigger (batch close)", () => {
         await mkBatch(await mkHouse()); // b runs alongside a today
         await closeBatch(a);
         const row = await rowFor(assetId, a);
-        // 11 days, today shared at least two ways (other batches in this DB may share more days)
+        // shared with whatever else ran in this DB
         expect(row!.days.toNumber()).toBeGreaterThan(0);
-        expect(row!.days.toNumber()).toBeLessThanOrEqual(10.5);
+        expect(row!.days.toNumber()).toBeLessThanOrEqual(21); // its 11 days, plus empty days before it if no batch ran
         expect(row!.amount.toNumber()).toBeCloseTo((10000 / LIFE_DAYS) * row!.days.toNumber(), 1);
     });
 

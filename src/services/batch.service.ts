@@ -13,7 +13,7 @@ import type {
 import { markEmptiedHousesCleaning } from "@lib/house-turnaround";
 import { farmDay } from "@lib/farm-day";
 import { costOfDays, dayNo, paidByDay, postIdle } from "@lib/asset-book";
-import { batchShares, unoccupiedDays, type Arrival, type Move, type Span } from "@lib/asset-days";
+import { batchShares, idleDays, GAP_TO_NEXT_BATCH, type Arrival, type Move, type Span } from "@lib/asset-days";
 import { getSettlementDays } from "@services/farm-settings.service";
 
 const include = { houseBalances: { include: { house: true } } } as const;
@@ -275,8 +275,10 @@ const CHARGE_TX = { timeout: 30_000 };
  *  - farm-wide (generator, pump): 1/n of each day it ran, n = batches running that day.
  * Each row records the days it paid, and a day is never paid past 1 across all rows -- so closes in any
  * order, a batch typed in late, a whole-farm switch or a same-day handover can't charge a day twice.
- * Then idle cost for every ACTIVE asset: days since its idle cursor up to this batch's end that no batch
- * used, as one row with no batch (a farm-level cost); the cursor moves to this end day either way.
+ * The empty days just before a batch arrived (up to GAP_TO_NEXT_BATCH: cleaning, getting ready) are that
+ * batch's too. Then idle cost for every ACTIVE asset: days since its idle cursor up to this batch's end
+ * in the warehouse, or empty with no batch arriving within the gap, as one row with no batch (a
+ * farm-level cost). The cursor stops before an empty spell a batch may still claim.
  * RETIRED assets still pay for the days before they were put away (no idle while away).
  * Only assets with a live unit, bought by the batch's end. Amounts come from the asset's history
  * (lib/asset-charge): a paid-off asset charges nothing, a life change re-spreads what's left.
@@ -348,7 +350,7 @@ async function chargeDepreciation(tx: Prisma.TransactionClient, id: string) {
         const shares = batchShares({
             ...common,
             batch: id,
-            from: Math.max(startDay, boughtDay),
+            from: Math.max(startDay - GAP_TO_NEXT_BATCH, boughtDay), // the empty days just before it arrived are its
             to: endDay,
             paid,
             ...(asset.retired_at && { before: dayNo(asset.retired_at) }),
@@ -368,6 +370,8 @@ async function chargeDepreciation(tx: Prisma.TransactionClient, id: string) {
         if (asset.status !== "ACTIVE") continue;
         const from = Math.max(asset.idle_through ? dayNo(asset.idle_through) + 1 : boughtDay, boughtDay);
         if (from > endDay) continue;
-        await postIdle(tx, asset, unoccupiedDays({ ...common, from, to: endDay }), paid, endDay);
+        // An empty spell the next batch may still claim (under GAP_TO_NEXT_BATCH old) stays open.
+        const idle = idleDays({ ...common, from, to: endDay, today: dayNo(new Date()) });
+        if (idle.settledThrough >= from) await postIdle(tx, asset, idle.days, paid, idle.settledThrough);
     }
 }
