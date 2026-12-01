@@ -1092,6 +1092,9 @@ model Asset {
   purchase_cost       Decimal     @db.Decimal(10, 2)
   purchase_date       DateTime
   useful_life_batches Int
+  // Shared by the whole farm (generator, pump): charged to every closing batch, split across the
+  // batches running at the time. false = fixed in one house, charged to batches in that house.
+  farm_wide           Boolean     @default(false)
   status              AssetStatus @default(ACTIVE)
   created_at          DateTime    @default(now())
 
@@ -1104,7 +1107,8 @@ model AssetDepreciation {
   asset       Asset    @relation(fields: [asset_id], references: [id])
   batch_id    String
   batch       Batches  @relation(fields: [batch_id], references: [id])
-  amount      Decimal  @db.Decimal(10, 2) // purchase_cost / useful_life_batches, computed at batch close
+  amount      Decimal  @db.Decimal(10, 2) // see lib/asset-charge.ts, computed at batch close
+  share       Decimal  @default(1) @db.Decimal(6, 4) // 1 = house equipment; 1/n = farm-wide split across n running batches
   computed_at DateTime @default(now())
 
   @@unique([asset_id, batch_id])
