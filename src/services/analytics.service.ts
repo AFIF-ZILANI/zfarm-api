@@ -834,7 +834,8 @@ function performanceRow(st: BatchStatement) {
         snapshot_cost: now?.cost ?? null,
         fcr: now?.fcr ?? null,
         cost_per_kg: now?.cost_per_kg ?? null,
-        /** Everything spent on the batch so far, farm-wide costs' share included (the P&L's total). */
-        cost_to_date: Number((st.costs + st.shared_costs.total).toFixed(2)),
+        /** Everything spent on the batch so far: its costs, the purchase cost of stock sold on other sales and the
+         * farm-wide costs' share -- the P&L's total cost (revenue less net profit). */
+        cost_to_date: Number((st.costs + st.other_sales_cost + st.shared_costs.total).toFixed(2)),
     };
 }

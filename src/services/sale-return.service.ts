@@ -1,6 +1,8 @@
 import prisma from "@lib/db";
 import { AppError } from "@lib/app-error";
 import { audit } from "@lib/audit";
+import { findByClientKey } from "@lib/client-key";
+import { handlePrismaWriteError } from "@lib/prisma-errors";
 import { assertBatchOpen } from "@lib/batch-guards";
 import { farmDay } from "@lib/farm-day";
 import { lockLot } from "@lib/coded-stock";
@@ -108,6 +110,10 @@ async function returnInTx(
     if (farmDay(input.return_date) < farmDay(sale.sale_date))
         throw AppError.badRequest("A return can't be dated before the sale", {
             fields: { return_date: "Pick the sale's date or a later one" },
+        });
+    if (farmDay(input.return_date) > farmDay(new Date()))
+        throw AppError.badRequest("A return can't be dated in the future", {
+            fields: { return_date: "Pick today or an earlier day" },
         });
     if (sale.batch_id) await assertBatchOpen(tx, sale.batch_id);
     const asked = input.lines ?? (await remainder(tx, sale.items, sale.kind));
@@ -325,8 +331,13 @@ async function returnInTx(
                 ? line.cost_total
                 : line.cost_total.times(qty).dividedBy(left).toDecimalPlaces(2);
         }
-        // Never below zero, even if a lot's cost changed since the bottle was scanned.
-        if (line.cost_total !== null) cost_back = Prisma.Decimal.min(cost_back, line.cost_total);
+        if (line.cost_total !== null)
+            // The last of a line takes all it has left, so it ends at 0 even if a lot's charges changed since the
+            // scan; otherwise never more than that.
+            cost_back =
+                sale.kind === "CODED" && qty.equals(left)
+                    ? line.cost_total
+                    : Prisma.Decimal.min(cost_back, line.cost_total);
         await tx.saleItem.update({
             where: { id: line.id },
             data: {
@@ -409,6 +420,7 @@ async function returnInTx(
             to_advance: how === "ADVANCE" ? excess : zero,
             recorded_by_id: actor_id,
             advance_payment_id,
+            ...(input.client_key !== undefined && { client_key: input.client_key }),
             items: { create: items },
         },
         include: { items: true },
@@ -426,7 +438,23 @@ async function returnInTx(
 
 export const SaleReturnService = {
     async create(sale_id: string, input: CreateSaleReturnInput, actor_id: string) {
-        return prisma.$transaction((tx) => returnInTx(tx, sale_id, input, actor_id, false));
+        const save = () =>
+            prisma.$transaction((tx) => returnInTx(tx, sale_id, input, actor_id, false));
+        const { client_key } = input;
+        try {
+            return client_key === undefined
+                ? await save()
+                : await findByClientKey(
+                      () =>
+                          prisma.saleReturn.findUnique({
+                              where: { client_key },
+                              include: { items: true },
+                          }),
+                      save,
+                  );
+        } catch (err) {
+            return handlePrismaWriteError(err);
+        }
     },
 
     /** Takes back everything still out on the sale -- a return of every line's remainder -- then closes it. */

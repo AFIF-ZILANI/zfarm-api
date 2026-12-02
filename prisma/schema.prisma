@@ -1634,6 +1634,8 @@ model SaleReturn {
   recorded_by_id String
   recorded_by    Profiles         @relation(fields: [recorded_by_id], references: [id])
   created_at     DateTime         @default(now())
+  // Set by the web form once per attempt, so a resent request returns this row instead of returning the stock twice.
+  client_key     String?          @unique
   items          SaleReturnItem[]
   // "Keep as advance": the CustomerPayment holding the advance. While this points at it, it can't be removed --
   // that would leave the SALE_REFUND outflow without its matching inflow.

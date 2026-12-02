@@ -4,6 +4,7 @@ import { BatchService } from "./batch.service";
 import { BirdSaleService } from "./bird-sale.service";
 import { ConsumptionService } from "./consumption.service";
 import { AnalyticsService, kgPerBaseUnit } from "./analytics.service";
+import { BatchPnlService } from "./batch-pnl.service";
 import { Prisma } from "../../prisma/generated/prisma/client";
 import { AppError } from "@lib/app-error";
 import { farmDay } from "@lib/farm-day";
@@ -277,6 +278,40 @@ describe("AnalyticsService", () => {
         expect(row.fcr).toBeNull();
         expect(Number(row.cost_to_date)).toBe(2000); // the direct expense; the feed was never purchased (unknown cost)
         expect(row.cost_per_kg).toBeCloseTo(2000 / 930, 2); // the expense was before the day-2 weighing
+    });
+
+    test("batchesPerformance cost_to_date is revenue - net_profit: the cost of stock sold counts like the P&L's total cost", async () => {
+        const other = await prisma.sale.create({
+            data: {
+                batch_id: batchId,
+                sale_date: new Date(),
+                total: 700,
+                paid_amount: 0,
+                due_amount: 700,
+                recorded_by_id: profileId,
+                items: {
+                    create: {
+                        item_id: feedItemId,
+                        quantity: 1,
+                        unit: "BAG",
+                        unit_price: 700,
+                        total_price: 700,
+                        cost_total: 400,
+                    },
+                },
+            },
+        });
+        try {
+            const row = (await AnalyticsService.batchesPerformance("RUNNING")).find(
+                (r) => r.batch_id === batchId,
+            )!;
+            expect(row.cost_to_date).toBe(2400); // the 2000 expense + 400 the stock sold cost
+            const st = await BatchPnlService.statement(batchId);
+            expect(row.cost_to_date).toBe(Number((st.revenue.net - st.net_profit).toFixed(2)));
+        } finally {
+            await prisma.saleItem.deleteMany({ where: { sale_id: other.id } });
+            await prisma.sale.delete({ where: { id: other.id } });
+        }
     });
 
     test("batchesPerformance computes FCR once the feed bag has a kg conversion; feedTrend sums it as KG", async () => {

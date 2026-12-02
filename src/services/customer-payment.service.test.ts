@@ -20,6 +20,7 @@ import {
     makeSale,
 } from "@lib/customer-test-fixtures";
 import { cleanReturnedSales, makeReturnedSale } from "@lib/returned-sale-fixture";
+import { listPaymentsQuerySchema } from "@validators/payment.validator";
 
 // 2011: a year no other fixture uses.
 const at = (d: number, m = 11) => new Date(Date.UTC(2011, m - 1, d));
@@ -165,9 +166,7 @@ describe("receive", () => {
         expect(await status(useAdvance(id, { ref_type: "SALE", ref_id: other, amount: 10 }))).toBe(
             400,
         );
-        expect(await status(useAdvance(id, { ref_type: "SALE", ref_id: c, amount: 10 }))).toBe(
-            400,
-        );
+        expect(await status(useAdvance(id, { ref_type: "SALE", ref_id: c, amount: 10 }))).toBe(400);
         expect(
             useAdvanceSchema.safeParse({ ref_type: "SALE", ref_id: null, amount: 1 }).success,
         ).toBe(false);
@@ -258,7 +257,12 @@ describe("refund", () => {
         const r = await refund(id, 100);
         expect(r!.direction).toBe("OUTGOING");
         expect(
-            r!.payments.map((p) => [p.ref_type, p.direction, p.from_instrument_id, Number(p.amount)]),
+            r!.payments.map((p) => [
+                p.ref_type,
+                p.direction,
+                p.from_instrument_id,
+                Number(p.amount),
+            ]),
         ).toEqual([["CUSTOMER_ADVANCE", "OUTGOING", account, 100]]);
         expect((await balance()) - before).toBe(-100);
         expect((await CustomerPaymentService.dues(id)).advance).toBe("200.00");
@@ -286,7 +290,10 @@ describe("remove", () => {
         const log = await prisma.auditLog.findFirstOrThrow({
             where: { table_name: "CustomerPayment", record_id: p!.id, action: "DELETE" },
         });
-        expect([log.action, log.note]).toEqual(["DELETE", expect.stringContaining("Entered twice")]);
+        expect([log.action, log.note]).toEqual([
+            "DELETE",
+            expect.stringContaining("Entered twice"),
+        ]);
     });
     test("refused while a refund of it stands; unknown is 404", async () => {
         const id = await customer();
@@ -369,5 +376,24 @@ describe("finance", () => {
         });
         const top = (await FinanceService.owed(1000)).receivables.top.find((r) => r.id === id);
         expect(top?.due).toBe(300);
+    });
+});
+
+describe("the payment list names the customer of a customer payment", () => {
+    test("rows of one amount received carry its customer_payment_id and customer_id; others carry none", async () => {
+        const id = await customer();
+        await receive(id, 100, { split: [] });
+        const { payments } = await PaymentService.getAll(
+            listPaymentsQuerySchema.parse({ ref_type: "CUSTOMER_ADVANCE", ref_id: id }),
+        );
+        expect(payments).toHaveLength(1);
+        expect(payments[0]).toMatchObject({ customer_id: id });
+        expect(payments[0]!.customer_payment_id).toBeTruthy();
+
+        const plain = await PaymentService.getAll(
+            listPaymentsQuerySchema.parse({ ref_type: "SALE", limit: 5 }),
+        );
+        for (const p of plain.payments)
+            if (!p.customer_payment_id) expect(p.customer_id).toBeNull();
     });
 });
