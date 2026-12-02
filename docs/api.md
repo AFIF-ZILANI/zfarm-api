@@ -969,8 +969,8 @@ Exact mirror of Purchases' money-math pattern.
 
 | Method | Path | Status | Body / Query |
 |---|---|---|---|
-| GET | `/api/sales` | 200 | query: `customer_id?`, `date_from?`, `date_to?`, `item_category?` (a string matching an `ItemCategory.code`, §6.8) |
-| GET | `/api/sales/:id` | 200 | includes `items`, `customer` |
+| GET | `/api/sales` | 200 | query: `customer_id?`, `date_from?`, `date_to?`, `item_category?` (a string matching an `ItemCategory.code`, §6.8), `kind?`, `status?` (`UNPAID` \| `PART_PAID` \| `PAID` \| `CANCELLED` \| `WAITING_SCAN`; a sale returned in full is none of the first three) |
+| GET | `/api/sales/:id` | 200 | includes `items`, `customer`, `paid`/`due` (true figures), `bottles`, `payments: [{ id, date, amount, direction, account, transaction_ref, note }]` (SALE in, SALE_REFUND out, oldest first) and `returns: [{ id, date, reason, credit, refund, to_advance, cancel, items: [{ sale_item_id, quantity, credit }] }]` (a cancel is the last return, `cancel: true`) |
 | POST | `/api/sales` | 201 | `{ customer_id?, sale_date, paid_amount? (default 0), recorded_by_id, items: [{ item_id, quantity, unit, unit_price }, ...] (min 1) }` |
 
 `total`/line `total_price`/`due_amount` computed server-side, same as

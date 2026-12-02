@@ -14,7 +14,7 @@ import { isNonDepleting } from "@lib/coded-stock";
 import { computeDiscount } from "@lib/discount";
 import { saleMoney, moneyFields } from "@lib/sale-money";
 import { stockLineCost } from "@lib/sale-cost";
-import { soldBottles } from "@services/sale-scan.service";
+import { SaleScanService, soldBottles } from "@services/sale-scan.service";
 import type {
     CreateSaleInput,
     ListSalesQuery,
@@ -106,6 +106,43 @@ function buildWhere(query: SalesSummaryQuery) {
     };
 }
 
+/** The list's `where`: the shared filters plus `status`. CANCELLED and WAITING_SCAN are a column and the scan
+ * screen's own list; the money statuses need each sale's true paid and due (not columns), so the matching ids
+ * are worked out first and the page is cut from them.
+ * ponytail: UNPAID / PART_PAID / PAID read every ACTIVE sale matching the other filters and WAITING_SCAN every QR
+ * sale (same ceiling as SaleScanService.waiting) -- fine into the thousands of sales; move the money math into
+ * SQL, or store a status column, if the list ever slows down. */
+async function listWhere(query: ListSalesQuery): Promise<Prisma.SaleWhereInput> {
+    const where = buildWhere(query);
+    const { status } = query;
+    if (status === undefined) return where;
+    if (status === "CANCELLED") return { ...where, status: "CANCELLED" };
+    if (status === "WAITING_SCAN") {
+        const waiting = await SaleScanService.waiting();
+        return { ...where, id: { in: waiting.map((s) => s.id) } };
+    }
+    const open = await prisma.sale.findMany({
+        where: { ...where, status: "ACTIVE" },
+        select: { id: true, total: true, returned_total: true },
+    });
+    const money = await saleMoney(
+        prisma,
+        open.map((s) => s.id),
+    );
+    const matching = open.filter((s) => {
+        // Returned in full: it owes nothing, but is neither paid nor unpaid.
+        if (s.returned_total.greaterThanOrEqualTo(s.total)) return false;
+        const { paid, due } = money.get(s.id)!;
+        const state = due.lessThanOrEqualTo(0)
+            ? "PAID"
+            : paid.greaterThan(0)
+              ? "PART_PAID"
+              : "UNPAID";
+        return state === status;
+    });
+    return { ...where, id: { in: matching.map((s) => s.id) } };
+}
+
 /** Bottles scanned out per sale line, one query for a whole page of sales. */
 async function scannedByLine(lineIds: string[]) {
     const counts = await prisma.stockUnit.groupBy({
@@ -119,7 +156,7 @@ async function scannedByLine(lineIds: string[]) {
 // Sale/SaleItem are append-only, same as Purchase/PurchaseItem -- no update.
 export const SaleService = {
     async getAll(query: ListSalesQuery) {
-        const where = buildWhere(query);
+        const where = await listWhere(query);
         const [sales, total] = await Promise.all([
             prisma.sale.findMany({
                 where,
@@ -226,15 +263,56 @@ export const SaleService = {
         });
         if (!sale) throw AppError.notFound("Sale");
         const lineIds = sale.items.map((l) => l.id);
-        const [scanned, paid] = await Promise.all([
+        const [scanned, paid, payments, returns] = await Promise.all([
             scannedByLine(lineIds),
             saleMoney(prisma, [id]),
+            // Money in (SALE) and money given back (SALE_REFUND), oldest first.
+            prisma.payment.findMany({
+                where: { ref_type: { in: ["SALE", "SALE_REFUND"] }, ref_id: id },
+                include: {
+                    to_instrument: { select: { label: true } },
+                    from_instrument: { select: { label: true } },
+                },
+                orderBy: [{ payment_date: "asc" }, { created_at: "asc" }],
+            }),
+            prisma.saleReturn.findMany({
+                where: { sale_id: id },
+                include: { items: true },
+                orderBy: { created_at: "asc" },
+            }),
         ]);
         return {
             ...sale,
             ...moneyFields(paid, id),
             items: sale.items.map((l) => ({ ...l, scanned: scanned.get(l.id) ?? 0 })),
             bottles: sale.kind === "CODED" ? await soldBottles(lineIds) : [],
+            payments: payments.map((p) => ({
+                id: p.id,
+                date: p.payment_date,
+                amount: p.amount.toFixed(2),
+                direction: p.direction,
+                // The farm's own account, on the side the money moved.
+                account:
+                    (p.direction === "OUTGOING" ? p.from_instrument : p.to_instrument)?.label ??
+                    null,
+                transaction_ref: p.transaction_ref,
+                note: p.note,
+            })),
+            returns: returns.map((r, i) => ({
+                id: r.id,
+                date: r.return_date,
+                reason: r.reason,
+                credit: r.credit.toFixed(2),
+                refund: r.refund.toFixed(2),
+                to_advance: r.to_advance.toFixed(2),
+                // A cancel is a return of everything left, and nothing can come back after it: the last one.
+                cancel: sale.status === "CANCELLED" && i === returns.length - 1,
+                items: r.items.map((it) => ({
+                    sale_item_id: it.sale_item_id,
+                    quantity: it.quantity.toString(),
+                    credit: it.credit.toFixed(2),
+                })),
+            })),
         };
     },
 
