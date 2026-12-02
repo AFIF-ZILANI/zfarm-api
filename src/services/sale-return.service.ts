@@ -6,6 +6,7 @@ import { lockLot } from "@lib/coded-stock";
 import { lineCredit } from "@lib/return-math";
 import { bottleCost } from "@lib/sale-cost";
 import { saleMoney } from "@lib/sale-money";
+import { lockCustomer } from "@services/customer-payment.service";
 import { writePayment } from "@services/payment.service";
 import { StockLedgerService } from "@services/stock-ledger.service";
 import { lockBills } from "@services/supplier-payment.service";
@@ -21,10 +22,14 @@ import type { CreateSaleReturnInput } from "@validators/sale-return.validator";
 type Tx = Prisma.TransactionClient;
 const D = (v: Prisma.Decimal | number) => new Prisma.Decimal(v);
 
-/** A line's quantity in its item's base unit -- the ledger's unit. Not toBaseQuantity: a deactivated item still
- * comes back. */
+/** A line's quantity in its item's base unit at today's conversion -- only for an item sold on one sale in several
+ * units, whose single OUT row can't be split by quantity alone. Not toBaseQuantity: a deactivated item still comes
+ * back. */
 async function toBase(tx: Tx, item_id: string, unit: string | null, qty: Prisma.Decimal) {
-    const item = await tx.item.findUniqueOrThrow({ where: { id: item_id }, select: { unit: true } });
+    const item = await tx.item.findUniqueOrThrow({
+        where: { id: item_id },
+        select: { unit: true },
+    });
     if (unit === null || unit === item.unit) return qty;
     const conversion = await tx.itemUnit.findUnique({ where: { item_id_unit: { item_id, unit } } });
     if (!conversion)
@@ -43,8 +48,7 @@ export const SaleReturnService = {
             });
             if (!owner) throw AppError.notFound("Sale");
             // Customer lock before the sale's, like every customer-money write.
-            if (owner.customer_id)
-                await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${"customer:" + owner.customer_id}, 0))`;
+            if (owner.customer_id) await lockCustomer(tx, owner.customer_id);
             await lockBills(tx, [sale_id]);
 
             const sale = await tx.sale.findUniqueOrThrow({
@@ -152,6 +156,91 @@ export const SaleReturnService = {
                     throw AppError.badRequest(
                         "Choose Refund and the account the money goes back from",
                     );
+                const inst = await tx.paymentInstrument.findUnique({
+                    where: { id: advanceAccount },
+                    select: { is_active: true },
+                });
+                if (!inst?.is_active)
+                    throw AppError.badRequest(
+                        "The account this sale was paid into is inactive — choose Refund and an active account",
+                    );
+            }
+
+            // Where the stock went, found before anything is written: a return with no OUT row to mirror is refused.
+            const stockOut = new Map<string, Prisma.StockLedgerGetPayload<object>>();
+            if (sale.kind === "STOCK")
+                for (const item_id of new Set(planned.map((p) => p.line.item_id))) {
+                    const out = await tx.stockLedger.findFirst({
+                        where: { ref_type: "SALE", ref_id: sale_id, item_id, direction: "OUT" },
+                    });
+                    if (!out)
+                        throw AppError.conflict(
+                            "There's no record of this sale's stock leaving the warehouse, so it can't be put back",
+                        );
+                    stockOut.set(item_id, out);
+                }
+            const bottleOut = new Map<string, Prisma.StockLedgerGetPayload<object>>();
+            const lots = new Set<string>();
+            for (const unit_id of planned.flatMap((p) => p.bottles)) {
+                // The latest: a bottle returned and sold again has two.
+                const out = await tx.stockLedger.findFirst({
+                    where: { reason: "SALE", ref_type: "SALE", ref_id: unit_id, direction: "OUT" },
+                    orderBy: { occurred_at: "desc" },
+                });
+                if (!out)
+                    throw AppError.conflict(
+                        "There's no record of a bottle named leaving stock, so it can't be put back",
+                    );
+                bottleOut.set(unit_id, out);
+                const unit = await tx.stockUnit.findUniqueOrThrow({
+                    where: { id: unit_id },
+                    select: { purchase_item_id: true },
+                });
+                if (unit.purchase_item_id) lots.add(unit.purchase_item_id);
+            }
+            // Lot locks in id order, so two returns can't deadlock.
+            for (const lot_id of [...lots].sort()) await lockLot(tx, lot_id);
+
+            // Bought stock back, one IN per item mirroring its one OUT row: that row pro rata by quantity when all
+            // the item's lines share a unit (today's conversion is never consulted), else converted line by line.
+            // The return that brings the last of an item back takes exactly what's left of the row.
+            for (const [item_id, out] of stockOut) {
+                const lines = sale.items.filter((l) => l.item_id === item_id);
+                const back = planned.filter((p) => p.line.item_id === item_id);
+                const qtyBack = back.reduce((s, p) => s.plus(p.qty), zero);
+                const leftAfter = lines
+                    .reduce((s, l) => s.plus(l.quantity).minus(l.returned_quantity), zero)
+                    .minus(qtyBack);
+                let quantity: Prisma.Decimal;
+                if (leftAfter.isZero()) {
+                    const already = await tx.stockLedger.aggregate({
+                        where: {
+                            ref_type: "SALE",
+                            ref_id: sale_id,
+                            item_id,
+                            reason: "SALE_RETURN",
+                        },
+                        _sum: { quantity: true },
+                    });
+                    quantity = out.quantity.minus(already._sum.quantity ?? zero);
+                } else if (new Set(lines.map((l) => l.unit)).size === 1) {
+                    const sold = lines.reduce((s, l) => s.plus(l.quantity), zero);
+                    quantity = out.quantity.times(qtyBack).dividedBy(sold).toDecimalPlaces(4);
+                } else {
+                    quantity = zero;
+                    for (const p of back)
+                        quantity = quantity.plus(await toBase(tx, item_id, p.line.unit, p.qty));
+                }
+                await StockLedgerService.record(tx, {
+                    item_id,
+                    quantity,
+                    direction: "IN",
+                    reason: "SALE_RETURN",
+                    ref_type: "SALE",
+                    ref_id: sale_id,
+                    ...(out.location_type !== null && { location_type: out.location_type }),
+                    ...(out.location_id !== null && { location_id: out.location_id }),
+                });
             }
 
             // Stock and cost back, line by line.
@@ -159,56 +248,21 @@ export const SaleReturnService = {
             for (const [i, p] of planned.entries()) {
                 const { line, qty, left, bottles } = p;
                 let cost_back = zero;
-                if (sale.kind === "STOCK") {
-                    const out = await tx.stockLedger.findFirst({
-                        where: {
-                            ref_type: "SALE",
-                            ref_id: sale_id,
-                            item_id: line.item_id,
-                            direction: "OUT",
-                        },
-                    });
-                    await StockLedgerService.record(tx, {
-                        item_id: line.item_id,
-                        quantity: await toBase(tx, line.item_id, line.unit, qty),
-                        direction: "IN",
-                        reason: "SALE_RETURN",
-                        ref_type: "SALE",
-                        ref_id: sale_id,
-                        location_type: out?.location_type ?? "WAREHOUSE",
-                        location_id: out?.location_id ?? sale.warehouse_id!,
-                    });
-                }
                 if (sale.kind === "CODED") {
                     for (const unit_id of bottles) {
-                        const unit = await tx.stockUnit.findUniqueOrThrow({
-                            where: { id: unit_id },
-                            select: { purchase_item_id: true },
+                        const out = bottleOut.get(unit_id)!;
+                        await StockLedgerService.record(tx, {
+                            item_id: out.item_id,
+                            quantity: out.quantity,
+                            direction: "IN",
+                            reason: "SALE_RETURN",
+                            ref_type: "SALE",
+                            ref_id: unit_id,
+                            ...(out.location_type !== null && {
+                                location_type: out.location_type,
+                            }),
+                            ...(out.location_id !== null && { location_id: out.location_id }),
                         });
-                        if (unit.purchase_item_id) await lockLot(tx, unit.purchase_item_id);
-                        // The latest: a bottle returned and sold again has two.
-                        const out = await tx.stockLedger.findFirst({
-                            where: {
-                                reason: "SALE",
-                                ref_type: "SALE",
-                                ref_id: unit_id,
-                                direction: "OUT",
-                            },
-                            orderBy: { occurred_at: "desc" },
-                        });
-                        if (out)
-                            await StockLedgerService.record(tx, {
-                                item_id: out.item_id,
-                                quantity: out.quantity,
-                                direction: "IN",
-                                reason: "SALE_RETURN",
-                                ref_type: "SALE",
-                                ref_id: unit_id,
-                                ...(out.location_type !== null && {
-                                    location_type: out.location_type,
-                                }),
-                                ...(out.location_id !== null && { location_id: out.location_id }),
-                            });
                         await tx.stockUnit.update({
                             where: { id: unit_id },
                             data: {

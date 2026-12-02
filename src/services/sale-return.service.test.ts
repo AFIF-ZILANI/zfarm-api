@@ -4,7 +4,12 @@ import { saleMoney, customerBalance } from "@lib/sale-money";
 import { getItemLocationBalance } from "@lib/stock-balance";
 import { bottleCost } from "@lib/sale-cost";
 import { sharedWarehouseId, seedStock } from "@lib/test-fixtures";
-import { cleanCustomers, makeAccount, makeCustomer, makeProfile } from "@lib/customer-test-fixtures";
+import {
+    cleanCustomers,
+    makeAccount,
+    makeCustomer,
+    makeProfile,
+} from "@lib/customer-test-fixtures";
 import { SaleService } from "./sale.service";
 import { SaleScanService } from "./sale-scan.service";
 import { SaleReturnService } from "./sale-return.service";
@@ -27,6 +32,8 @@ let lot: string[]; // five sealed bottles of `coded`
 const saleIds: string[] = [];
 const batchIds: string[] = [];
 const extraCustomers: string[] = [];
+const extraItems: string[] = [];
+const extraAccounts: string[] = [];
 
 const today = new Date();
 const sell = async (over: Record<string, unknown>) => {
@@ -140,7 +147,9 @@ beforeAll(async () => {
 
 afterAll(async () => {
     await prisma.payment.deleteMany({ where: { ref_id: { in: saleIds } } });
-    await prisma.saleReturnItem.deleteMany({ where: { sale_return: { sale_id: { in: saleIds } } } });
+    await prisma.saleReturnItem.deleteMany({
+        where: { sale_return: { sale_id: { in: saleIds } } },
+    });
     await prisma.saleReturn.deleteMany({ where: { sale_id: { in: saleIds } } });
     await prisma.stockUnit.deleteMany({ where: { purchase_item: { purchase_id: purchaseId } } });
     await prisma.saleItem.deleteMany({ where: { sale_id: { in: saleIds } } });
@@ -148,11 +157,12 @@ afterAll(async () => {
     await prisma.batches.deleteMany({ where: { id: { in: batchIds } } });
     await prisma.purchaseItem.deleteMany({ where: { purchase_id: purchaseId } });
     await prisma.purchase.delete({ where: { id: purchaseId } });
-    await prisma.stockLedger.deleteMany({ where: { item_id: { in: [bag, coded, farm] } } });
-    await prisma.item.deleteMany({ where: { id: { in: [bag, coded, farm] } } });
+    const items = [bag, coded, farm, ...extraItems];
+    await prisma.stockLedger.deleteMany({ where: { item_id: { in: items } } });
+    await prisma.item.deleteMany({ where: { id: { in: items } } });
     await cleanCustomers({
         customers: [customer, ...extraCustomers],
-        accounts: [account],
+        accounts: [account, ...extraAccounts],
         profiles: [actor],
     });
 });
@@ -287,7 +297,10 @@ describe("SaleReturnService", () => {
         expect(await refusal(ret(s.id, two))).toBe("400 Say how the money goes back");
 
         let before = await cash();
-        const r1 = await ret(s.id, { ...two, money_back: { how: "REFUND", instrument_id: account } });
+        const r1 = await ret(s.id, {
+            ...two,
+            money_back: { how: "REFUND", instrument_id: account },
+        });
         expect(r1.refund.toFixed(2)).toBe("180.00");
         const refund = await prisma.payment.findFirstOrThrow({
             where: { ref_type: "SALE_REFUND", ref_id: s.id },
@@ -347,7 +360,13 @@ describe("SaleReturnService", () => {
                 recorded_by_id: actor,
                 items: {
                     create: [
-                        { item_id: farm, quantity: 1, unit: "BAG", unit_price: 100, total_price: 100 },
+                        {
+                            item_id: farm,
+                            quantity: 1,
+                            unit: "BAG",
+                            unit_price: 100,
+                            total_price: 100,
+                        },
                     ],
                 },
             },
@@ -413,6 +432,98 @@ describe("SaleReturnService", () => {
         ]);
     });
 
+    test("STOCK: what comes back mirrors what left, whatever the item's units say now", async () => {
+        const feed = await prisma.item.create({
+            data: {
+                name: `Return feed ${crypto.randomUUID()}`,
+                normalized_key: `return feed ${crypto.randomUUID()}`,
+                category: "OTHER",
+                unit: "KG",
+                itemUnits: { create: { unit: "BAG", factor_to_base: 50 } },
+            },
+        });
+        extraItems.push(feed.id);
+        await seedStock(feed.id, wh, 1000);
+        const s = await sell({
+            items: [{ item_id: feed.id, quantity: 4, unit: "BAG", unit_price: 10 }],
+        });
+        const line = await lineOf(s.id);
+        const backIn = () =>
+            prisma.stockLedger
+                .findMany({
+                    where: { ref_id: s.id, reason: "SALE_RETURN" },
+                    orderBy: { occurred_at: "asc" },
+                })
+                .then((rows) => rows.map((r) => r.quantity.toNumber()));
+
+        // The bag is re-weighed after the sale: the return still brings back what left (200 kg over 4 bags).
+        await prisma.itemUnit.update({
+            where: { item_id_unit: { item_id: feed.id, unit: "BAG" } },
+            data: { factor_to_base: 40 },
+        });
+        await ret(s.id, { lines: [{ sale_item_id: line.id, quantity: 1 }] });
+        expect(await backIn()).toEqual([50]);
+        // The unit taken off the item doesn't block it either.
+        await prisma.itemUnit.delete({
+            where: { item_id_unit: { item_id: feed.id, unit: "BAG" } },
+        });
+        await ret(s.id, { lines: [{ sale_item_id: line.id, quantity: 3 }] });
+        expect(await backIn()).toEqual([50, 150]);
+    });
+
+    test("no record of the stock leaving: refused, nothing written", async () => {
+        const s = await bags([[2, 10]]);
+        const line = await lineOf(s.id);
+        await prisma.stockLedger.deleteMany({ where: { ref_type: "SALE", ref_id: s.id } });
+        expect(
+            await refusal(ret(s.id, { lines: [{ sale_item_id: line.id, quantity: 1 }] })),
+        ).toStartWith("409");
+        expect(
+            (
+                await prisma.saleItem.findUniqueOrThrow({ where: { id: line.id } })
+            ).returned_quantity.toNumber(),
+        ).toBe(0);
+
+        const c = await sell({
+            kind: "CODED",
+            warehouse_id: undefined,
+            items: [{ item_id: coded, quantity: 1, unit_price: 80 }],
+        });
+        const cl = await lineOf(c.id);
+        // Marked sold without its ledger row.
+        await prisma.stockUnit.update({
+            where: { id: lot[4]! },
+            data: { status: "SOLD", sale_item_id: cl.id, sold_at: today },
+        });
+        expect(
+            await refusal(ret(c.id, { lines: [{ sale_item_id: cl.id, bottle_ids: [lot[4]] }] })),
+        ).toStartWith("409");
+        expect((await prisma.stockUnit.findUniqueOrThrow({ where: { id: lot[4]! } })).status).toBe(
+            "SOLD",
+        );
+    });
+
+    test("keep as advance refuses an account that has since been deactivated", async () => {
+        const old = await makeAccount("Sale return old account");
+        extraAccounts.push(old);
+        const s = await bags([[2, 50]], {
+            customer_id: customer,
+            paid_amount: 100,
+            paid_to_instrument_id: old,
+        });
+        await prisma.paymentInstrument.update({ where: { id: old }, data: { is_active: false } });
+        expect(
+            await refusal(
+                ret(s.id, {
+                    lines: [{ sale_item_id: (await lineOf(s.id)).id, quantity: 1 }],
+                    money_back: { how: "ADVANCE" },
+                }),
+            ),
+        ).toBe(
+            "400 The account this sale was paid into is inactive — choose Refund and an active account",
+        );
+    });
+
     test("two returns at once can't both take the last of a line", async () => {
         const s = await bags([[5, 10]]);
         const line = await lineOf(s.id);
@@ -452,7 +563,9 @@ describe("SaleReturnService", () => {
         const c = await bags([[2, 10]]);
         await prisma.sale.update({ where: { id: c.id }, data: { status: "CANCELLED" } });
         expect(
-            await refusal(ret(c.id, { lines: [{ sale_item_id: (await lineOf(c.id)).id, quantity: 1 }] })),
+            await refusal(
+                ret(c.id, { lines: [{ sale_item_id: (await lineOf(c.id)).id, quantity: 1 }] }),
+            ),
         ).toStartWith("409");
     });
 });

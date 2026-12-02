@@ -30,7 +30,7 @@ type Tx = Prisma.TransactionClient;
 type BillType = "SALE" | "BIRD_SALE";
 const D = (v: Prisma.Decimal | number | null | undefined) => new Prisma.Decimal(v ?? 0);
 
-const lockCustomer = (tx: Tx, customer_id: string) =>
+export const lockCustomer = (tx: Tx, customer_id: string) =>
     tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${"customer:" + customer_id}, 0))`;
 
 /** Received ahead and not used yet, less what the farm gave back. */
