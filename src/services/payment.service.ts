@@ -18,7 +18,10 @@ import {
 // readable here.
 type RefType = PaymentRefType;
 // An advance settles nothing yet, so it has no bill either.
-type BillRef = Exclude<RefType, (typeof NO_BILL_REFS)[number] | "SUPPLIER_ADVANCE">;
+type BillRef = Exclude<
+    RefType,
+    (typeof NO_BILL_REFS)[number] | "SUPPLIER_ADVANCE" | "CUSTOMER_ADVANCE"
+>;
 
 const REF_LABEL: Record<BillRef, string> = {
     SALE: "Sale",
@@ -28,6 +31,7 @@ const REF_LABEL: Record<BillRef, string> = {
     PAYROLL: "Payout",
     LOAN: "Loan",
     SUPPLIER_OPENING: "Supplier",
+    CUSTOMER_OPENING: "Customer",
 };
 
 /** What an over-payment message calls the bill. */
@@ -39,6 +43,7 @@ const DUE_NOUN: Record<BillRef, string> = {
     PAYROLL: "payout",
     LOAN: "loan",
     SUPPLIER_OPENING: "old balance",
+    CUSTOMER_OPENING: "old balance",
 };
 
 /** Money in or out follows from what the payment settles -- never from the client. A LOAN payment
@@ -60,6 +65,9 @@ const DIRECTION = {
     SUPPLIER_OPENING: "OUTGOING",
     // What was paid ahead; a supplier giving it back is an INCOMING row written by SupplierPaymentService.
     SUPPLIER_ADVANCE: "OUTGOING",
+    CUSTOMER_OPENING: "INCOMING",
+    // Received ahead; the farm giving it back is an OUTGOING row written by CustomerPaymentService.
+    CUSTOMER_ADVANCE: "INCOMING",
     TAX_PAID: "OUTGOING",
 } as const satisfies Record<RefType, "INCOMING" | "OUTGOING">;
 
@@ -122,6 +130,13 @@ async function owedForRef(
             case "SUPPLIER_OPENING":
                 return (
                     await tx.suppliers.findUnique({
+                        where: { id: ref_id },
+                        select: { opening_due: true },
+                    })
+                )?.opening_due;
+            case "CUSTOMER_OPENING":
+                return (
+                    await tx.customers.findUnique({
                         where: { id: ref_id },
                         select: { opening_due: true },
                     })
@@ -223,7 +238,7 @@ export const PaymentService = {
     /** Live outstanding balance for one polymorphic ref -- the owed figure
      * minus every Payment recorded against it. */
     async outstandingForRef(ref_type: RefType, ref_id: string) {
-        if (isNoBill(ref_type) || ref_type === "SUPPLIER_ADVANCE")
+        if (isNoBill(ref_type) || ref_type === "SUPPLIER_ADVANCE" || ref_type === "CUSTOMER_ADVANCE")
             throw AppError.badRequest("This kind of payment has no bill");
         return outstandingWithin(prisma, ref_type, ref_id);
     },
@@ -241,8 +256,9 @@ export const PaymentService = {
 
 /** A payment as written -- the API's create body, or a loan installment from LoanService. */
 export type PaymentWrite = Omit<CreatePaymentInput, "ref_type"> & {
-    ref_type: CreatePaymentInput["ref_type"] | "LOAN" | "SUPPLIER_OPENING";
+    ref_type: CreatePaymentInput["ref_type"] | "LOAN" | "SUPPLIER_OPENING" | "CUSTOMER_OPENING";
     supplier_payment_id?: string;
+    customer_payment_id?: string;
     /** Set only by ProfitSplitService. */
     split_move?: SplitMove;
 };
@@ -345,6 +361,9 @@ export async function writePayment(tx: Prisma.TransactionClient, data: PaymentWr
             ...(data.client_key !== undefined && { client_key: data.client_key }),
             ...(data.supplier_payment_id !== undefined && {
                 supplier_payment_id: data.supplier_payment_id,
+            }),
+            ...(data.customer_payment_id !== undefined && {
+                customer_payment_id: data.customer_payment_id,
             }),
             ...(data.split_move !== undefined && { split_move: data.split_move }),
         },

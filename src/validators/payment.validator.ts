@@ -16,6 +16,8 @@ export const PAYMENT_REF_TYPES = [
     "TRANSFER",
     "SUPPLIER_OPENING",
     "SUPPLIER_ADVANCE",
+    "CUSTOMER_OPENING",
+    "CUSTOMER_ADVANCE",
     "TAX_PAID",
 ] as const;
 
@@ -35,7 +37,7 @@ export const NO_BILL_REFS = [
  * proof of transfer, and Payment cannot. Queryable, not writable.
  * See docs/payroll-ledger-bridge.md. LOAN is absent too: an installment goes through
  * POST /loans/:id/installments, which also books its interest. SUPPLIER_* are parts of a
- * supplier payment (POST /suppliers/:id/payments).
+ * supplier payment (POST /suppliers/:id/payments), CUSTOMER_* of a customer payment (POST /customers/:id/payments).
  */
 const creatableRefType = z.enum(["SALE", "BIRD_SALE", "PURCHASE", "EXPENSE", ...NO_BILL_REFS]);
 const refType = z.enum(PAYMENT_REF_TYPES);
