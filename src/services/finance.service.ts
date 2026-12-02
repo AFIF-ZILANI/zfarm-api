@@ -167,6 +167,32 @@ async function supplierMoneyAt(at: Date) {
     return row!;
 }
 
+/** The customer side of supplierMoneyAt: money received before `at`, split into what settled a sale or old
+ * balance that already existed, and what was then an advance (net of what was given back). */
+async function customerMoneyAt(at: Date) {
+    const before = at.toISOString().replace("Z", "");
+    const [row] = await prisma.$queryRaw<{ settled: Prisma.Decimal; advances: Prisma.Decimal }[]>`
+        SELECT
+            COALESCE(SUM(p.amount) FILTER (
+                WHERE s.sale_date < ${before}::timestamp
+                   OR bs.sale_date < ${before}::timestamp
+                   OR c.opening_date < ${before}::timestamp
+            ), 0) AS settled,
+            COALESCE(SUM(CASE WHEN p.direction = 'OUTGOING' THEN -p.amount ELSE p.amount END) FILTER (
+                WHERE p.ref_type = 'CUSTOMER_ADVANCE'
+                   OR s.sale_date >= ${before}::timestamp
+                   OR bs.sale_date >= ${before}::timestamp
+                   OR c.opening_date >= ${before}::timestamp
+            ), 0) AS advances
+        FROM "Payment" p
+        LEFT JOIN "Sale" s ON p.ref_type = 'SALE' AND s.id = p.ref_id
+        LEFT JOIN "BirdSale" bs ON p.ref_type = 'BIRD_SALE' AND bs.id = p.ref_id
+        LEFT JOIN "Customers" c ON p.ref_type = 'CUSTOMER_OPENING' AND c.id = p.ref_id
+        WHERE p.ref_type IN ('SALE', 'BIRD_SALE', 'CUSTOMER_OPENING', 'CUSTOMER_ADVANCE')
+          AND p.payment_date < ${before}::timestamp`;
+    return row!;
+}
+
 /** Cash in each fund's accounts at an instant. A transfer counts here: it is what moves money between them. */
 async function cashByFund(at: Date) {
     const before = at.toISOString().replace("Z", "");
@@ -194,10 +220,11 @@ export async function balancesAt(at: Date) {
         birdSales,
         purchases,
         expenses,
-        salesPaid,
         expensesPaid,
         openings,
+        customerOpenings,
         supplierMoney,
+        customerMoney,
         loansTaken,
         loansRepaid,
         cashIn,
@@ -222,10 +249,6 @@ export async function balancesAt(at: Date) {
             _sum: { amount: true },
         }),
         prisma.payment.aggregate({
-            where: { ref_type: { in: ["SALE", "BIRD_SALE"] }, payment_date: before },
-            _sum: { amount: true },
-        }),
-        prisma.payment.aggregate({
             where: { ref_type: "EXPENSE", payment_date: before },
             _sum: { amount: true },
         }),
@@ -234,7 +257,13 @@ export async function balancesAt(at: Date) {
             where: { opening_date: before },
             _sum: { opening_due: true },
         }),
+        // Owed by customers from before FMS.
+        prisma.customers.aggregate({
+            where: { opening_date: before },
+            _sum: { opening_due: true },
+        }),
         supplierMoneyAt(at),
+        customerMoneyAt(at),
         // A loan owes its total (principal + interest); installments are its OUTGOING payments.
         prisma.loan.aggregate({ where: { received_on: before }, _sum: { total_payable: true } }),
         prisma.payment.aggregate({
@@ -251,7 +280,8 @@ export async function balancesAt(at: Date) {
         reserve_cash: cashIn("RESERVE"),
         receivables: D(sales._sum.due_amount)
             .plus(D(birdSales._sum.due_amount))
-            .minus(D(salesPaid._sum.amount)),
+            .plus(D(customerOpenings._sum.opening_due))
+            .minus(D(customerMoney.settled)),
         payables: D(purchases._sum.due_amount)
             .plus(D(openings._sum.opening_due))
             .plus(D(expenses._sum.amount))
@@ -259,6 +289,8 @@ export async function balancesAt(at: Date) {
             .minus(D(supplierMoney.settled)),
         // Never netted off payables: money with one supplier doesn't pay another.
         supplier_advances: D(supplierMoney.advances),
+        // Money the farm owes back to customers; never netted off receivables, for the same reason.
+        customer_advances: D(customerMoney.advances),
         loans_owed: D(loansTaken._sum.total_payable).minus(D(loansRepaid._sum.amount)),
     };
 }
@@ -287,6 +319,7 @@ async function periodFigures(range: Range) {
         payables: n(end.payables),
         loans_owed: n(end.loans_owed),
         supplier_advances: n(end.supplier_advances),
+        customer_advances: n(end.customer_advances),
         cost_breakdown: costLines,
     };
 }
@@ -375,7 +408,12 @@ export const FinanceService = {
                 // By kind as well as id: an old balance and an advance both carry the supplier's id.
                 prisma.payment.groupBy({ by: ["ref_type", "ref_id"], _sum: { amount: true } }),
                 prisma.customers.findMany({
-                    select: { id: true, profile: { select: { name: true } } },
+                    select: {
+                        id: true,
+                        opening_due: true,
+                        opening_date: true,
+                        profile: { select: { name: true } },
+                    },
                 }),
                 prisma.suppliers.findMany({
                     select: {
@@ -430,8 +468,8 @@ export const FinanceService = {
         const left = (ref_type: string, id: string, due: Prisma.Decimal) =>
             due.minus(paidBy.get(`${ref_type}:${id}`) ?? 0);
         return {
-            receivables: tally(
-                [
+            receivables: tally([
+                ...[
                     ...sales.map((s) => ({ ...s, ref: "SALE", date: s.sale_date })),
                     ...birdSales.map((s) => ({ ...s, ref: "BIRD_SALE", date: s.sale_date })),
                 ].map((s) => ({
@@ -442,7 +480,15 @@ export const FinanceService = {
                     date: s.date,
                     due: left(s.ref, s.id, s.due_amount),
                 })),
-            ),
+                ...customers
+                    .filter((c) => c.opening_due.greaterThan(0))
+                    .map((c) => ({
+                        key: c.id,
+                        name: c.profile.name,
+                        date: c.opening_date!,
+                        due: left("CUSTOMER_OPENING", c.id, c.opening_due),
+                    })),
+            ]),
             payables: tally([
                 ...purchases.map((p) => ({
                     key: p.supplier_id ?? "no-supplier",

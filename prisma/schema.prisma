@@ -248,6 +248,11 @@ enum PaymentRefType {
   SUPPLIER_OPENING
   /// Paid before the goods: not used yet. An INCOMING one is the supplier giving it back.
   SUPPLIER_ADVANCE
+  // Parts of a CustomerPayment (always grouped under one); ref_id = the customer.
+  /// Settled the customer's old balance (Customers.opening_due).
+  CUSTOMER_OPENING
+  /// Received before a sale: not used yet. An OUTGOING one is the farm giving it back.
+  CUSTOMER_ADVANCE
   /// Income tax or a regulatory fee, from the money held for it: no bill, and not a batch cost.
   TAX_PAID
 }
@@ -600,6 +605,7 @@ model Profiles {
   expensesRecorded        Expense[]
   loansRecorded           Loan[]
   supplierPayments        SupplierPayment[]
+  customerPayments        CustomerPayment[]
   profitSplits            ProfitSplit[]
   salesRecorded           Sale[]
   birdSalesRecorded       BirdSale[]
@@ -715,8 +721,14 @@ model Customers {
   created_at DateTime @default(now())
   updated_at DateTime @updatedAt
 
+  /// Owed by the customer from before FMS, whose sales were never entered. Never revenue.
+  opening_due  Decimal   @default(0) @db.Decimal(10, 2)
+  opening_date DateTime?
+  opening_note String?
+
   sales     Sale[]
   birdSales BirdSale[]
+  payments  CustomerPayment[]
 }
 
 model Suppliers {
@@ -1761,10 +1773,15 @@ model Payment {
   supplier_payment_id String?
   supplier_payment    SupplierPayment? @relation(fields: [supplier_payment_id], references: [id], onDelete: Restrict)
 
+  /// The one amount received from (or given back to) a customer that this row is part of.
+  customer_payment_id String?
+  customer_payment    CustomerPayment? @relation(fields: [customer_payment_id], references: [id], onDelete: Restrict)
+
   split_move SplitMove?
 
   @@index([ref_type, ref_id])
   @@index([supplier_payment_id])
+  @@index([customer_payment_id])
   @@index([from_instrument_id])
   @@index([to_instrument_id])
 }
@@ -1789,6 +1806,7 @@ model PaymentInstrument {
   payments_from    Payment[]         @relation("PaymentFrom")
   payments_to      Payment[]         @relation("PaymentTo")
   supplierPayments SupplierPayment[]
+  customerPayments CustomerPayment[]
 }
 
 /// What was really handed to a supplier (OUTGOING) or given back by one (INCOMING), once. The Payment rows
@@ -1812,6 +1830,30 @@ model SupplierPayment {
   payments Payment[]
 
   @@index([supplier_id, payment_date])
+}
+
+/// What was really received from a customer (INCOMING) or given back to one (OUTGOING), once. The mirror of
+/// SupplierPayment: its Payment rows settle sales, bird sales, the old balance, or are held as an advance.
+model CustomerPayment {
+  id              String            @id @default(uuid())
+  customer_id     String
+  customer        Customers         @relation(fields: [customer_id], references: [id], onDelete: Restrict)
+  direction       PaymentType
+  amount          Decimal           @db.Decimal(10, 2)
+  payment_date    DateTime
+  instrument_id   String
+  instrument      PaymentInstrument @relation(fields: [instrument_id], references: [id], onDelete: Restrict)
+  transaction_ref String?
+  note            String?
+  recorded_by_id  String
+  recorded_by     Profiles          @relation(fields: [recorded_by_id], references: [id], onDelete: Restrict)
+  created_at      DateTime          @default(now())
+  // See Sale.client_key.
+  client_key      String?           @unique
+
+  payments Payment[]
+
+  @@index([customer_id, payment_date])
 }
 
 // ════════════════════════════════════════════════════════════════════

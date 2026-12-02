@@ -116,6 +116,7 @@ export const AnalyticsService = {
             paidByType,
             instruments,
             openings,
+            customerOpenings,
         ] = await Promise.all([
             prisma.sale.aggregate({
                 where: { sale_date: { gte: monthStart, lt: monthEnd } },
@@ -143,13 +144,21 @@ export const AnalyticsService = {
                 by: ["ref_type"],
                 where: {
                     ref_type: {
-                        in: ["PURCHASE", "SALE", "BIRD_SALE", "EXPENSE", "SUPPLIER_OPENING"],
+                        in: [
+                            "PURCHASE",
+                            "SALE",
+                            "BIRD_SALE",
+                            "EXPENSE",
+                            "SUPPLIER_OPENING",
+                            "CUSTOMER_OPENING",
+                        ],
                     },
                 },
                 _sum: { amount: true },
             }),
             prisma.paymentInstrument.findMany({ where: { is_active: true } }),
             prisma.suppliers.aggregate({ _sum: { opening_due: true } }),
+            prisma.customers.aggregate({ _sum: { opening_due: true } }),
         ]);
         const zeroDec = new Prisma.Decimal(0);
         const paid = (t: string) =>
@@ -165,7 +174,8 @@ export const AnalyticsService = {
         // that would overpay a record is refused.
         const outstandingReceivables = (salesDue._sum.due_amount ?? zeroDec)
             .minus(paid("SALE"))
-            .plus((birdSalesDue._sum.due_amount ?? zeroDec).minus(paid("BIRD_SALE"))); // raw Prisma.Decimal, not .toString()'d -- matches every sibling
+            .plus((birdSalesDue._sum.due_amount ?? zeroDec).minus(paid("BIRD_SALE")))
+            .plus((customerOpenings._sum.opening_due ?? zeroDec).minus(paid("CUSTOMER_OPENING"))); // raw Prisma.Decimal, not .toString()'d -- matches every sibling
 
         // Two grouped queries for every instrument at once, not three queries per instrument.
         const ids = instruments.map((i) => i.id);
