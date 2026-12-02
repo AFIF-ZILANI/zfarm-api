@@ -10,10 +10,13 @@ import {
 } from "@lib/test-fixtures";
 import { PaymentService } from "./payment.service";
 import { cleanReturnedSales, makeReturnedSale } from "@lib/returned-sale-fixture";
+import { cleanCustomers, makeCustomer } from "@lib/customer-test-fixtures";
 import { getItemLocationBalance } from "@lib/stock-balance";
 import { SaleScanService } from "./sale-scan.service";
 import { createLookupService } from "@lib/lookup-factory";
-import { createSaleSchema } from "@validators/sale.validator";
+import { createSaleSchema, listSalesQuerySchema } from "@validators/sale.validator";
+import { SaleReturnService } from "./sale-return.service";
+import { cancelSaleSchema, createSaleReturnSchema } from "@validators/sale-return.validator";
 import type { Prisma } from "../../prisma/generated/prisma/client";
 
 let itemId: string;
@@ -250,6 +253,170 @@ describe("SaleService", () => {
         const { sales } = await SaleService.getAll({ page: 1, limit: 100 });
         const row = sales.find((s) => s.id === sale!.id)!;
         expect([row.paid, row.due]).toEqual(["50.00", "50.00"]);
+    });
+});
+
+describe("SaleService status filter and history", () => {
+    let actor: string;
+    let customer: string;
+    let account: string;
+    let wh: string;
+    const ids: string[] = [];
+    // A day no other test sells on, so the date range below holds only this block's sales.
+    const day = new Date(Date.UTC(2009, 5, 1));
+    const range = { date_from: day, date_to: new Date(Date.UTC(2009, 5, 2)) };
+
+    // Five bags at 100 (500), `paid` of it paid on the day.
+    const sell = async (paid: number) => {
+        const item = await prisma.item.create({
+            data: {
+                name: `Status ${crypto.randomUUID()}`,
+                normalized_key: `status ${crypto.randomUUID()}`,
+                category: "OTHER",
+                unit: "BAG",
+            },
+        });
+        await seedStock(item.id, wh, 10);
+        const sale = await SaleService.create({
+            kind: "STOCK",
+            sale_date: day,
+            warehouse_id: wh,
+            paid_amount: paid,
+            ...(paid > 0 && { paid_to_instrument_id: account }),
+            recorded_by_id: actor,
+            items: [{ item_id: item.id, quantity: 5, unit: "BAG", unit_price: 100 }],
+        } as never);
+        ids.push(sale!.id);
+        return sale!;
+    };
+    const idsFor = async (status: string, extra: Record<string, unknown> = {}) =>
+        (
+            await SaleService.getAll({ page: 1, limit: 100, ...range, status, ...extra } as never)
+        ).sales
+            .map((s) => s.id)
+            .sort();
+
+    beforeAll(async () => {
+        wh = await sharedWarehouseId();
+        account = await sharedInstrumentId();
+        customer = await makeCustomer();
+        actor = (
+            await prisma.profiles.create({
+                data: {
+                    name: "Status Actor",
+                    mobile: `+880${Math.floor(1e9 + Math.random() * 8e9)}`,
+                    role: "ADMIN",
+                },
+            })
+        ).id;
+    });
+
+    afterAll(async () => {
+        await cleanReturnedSales(ids);
+        await cleanCustomers({ customers: [customer], accounts: [], profiles: [] });
+        await purgeAuditLog({ where: { changed_by_id: actor } });
+        await prisma.profiles.delete({ where: { id: actor } });
+    });
+
+    test("status filter: unpaid, part paid, paid, cancelled -- and a sale returned in full is none of the money ones", async () => {
+        const unpaid = await sell(0);
+        const part = await sell(200);
+        const paid = await sell(500);
+        // 900 paid, one bag back and refunded: still fully paid.
+        const refunded = await makeReturnedSale({ actor, account, date: day });
+        ids.push(refunded);
+        // Everything back with nothing paid: it owes nothing, but it reads "Returned", not "Paid".
+        const allBack = await sell(0);
+        await SaleReturnService.create(
+            allBack.id,
+            createSaleReturnSchema.parse({
+                return_date: day,
+                reason: "All of it came back",
+                lines: [{ sale_item_id: allBack.items[0]!.id, quantity: 5 }],
+            }),
+            actor,
+        );
+        const cancelled = await sell(0);
+        await SaleReturnService.cancel(
+            cancelled.id,
+            cancelSaleSchema.parse({ return_date: day, reason: "Entered twice" }),
+            actor,
+        );
+
+        expect(await idsFor("UNPAID")).toEqual([unpaid.id]);
+        expect(await idsFor("PART_PAID")).toEqual([part.id]);
+        expect(await idsFor("PAID")).toEqual([paid.id, refunded].sort());
+        expect(await idsFor("CANCELLED")).toEqual([cancelled.id]);
+
+        // Paging counts the filtered set, not every sale in the range.
+        const second = await SaleService.getAll({
+            page: 2,
+            limit: 1,
+            ...range,
+            status: "PAID",
+        } as never);
+        expect(second.meta.total).toBe(2);
+        expect(second.sales).toHaveLength(1);
+        // It combines with the other filters.
+        expect(await idsFor("UNPAID", { kind: "CODED" })).toEqual([]);
+        expect(await idsFor("UNPAID", { kind: "STOCK" })).toEqual([unpaid.id]);
+    });
+
+    test("the list takes only the five known statuses", () => {
+        expect(listSalesQuerySchema.safeParse({ status: "WAITING_SCAN" }).success).toBe(true);
+        expect(listSalesQuerySchema.safeParse({ status: "RETURNED" }).success).toBe(false);
+    });
+
+    test("detail lists the payments and the returns on the sale", async () => {
+        const label = (await prisma.paymentInstrument.findUniqueOrThrow({ where: { id: account } }))
+            .label;
+        const id = await makeReturnedSale({ actor, account, date: day });
+        ids.push(id);
+        const d = await SaleService.getById(id);
+        expect(d.payments.map((p) => [p.direction, p.amount, p.account])).toEqual([
+            ["INCOMING", "900.00", label],
+            ["OUTGOING", "180.00", label],
+        ]);
+        // A refund is real money out: not flagged as an advance.
+        expect(d.payments.map((p) => p.kept_as_advance)).toEqual([false, false]);
+        expect(d.returns).toHaveLength(1);
+        expect(d.returns[0]).toMatchObject({
+            reason: "Came back",
+            credit: "180.00",
+            refund: "180.00",
+            to_advance: "0.00",
+            cancel: false,
+            items: [{ sale_item_id: d.items[0]!.id, quantity: "1", credit: "180.00" }],
+        });
+    });
+
+    test("a return kept as advance flags its give-back leg: cash didn't move", async () => {
+        const id = await makeReturnedSale({
+            actor,
+            account,
+            date: day,
+            customer_id: customer,
+            how: "ADVANCE",
+        });
+        ids.push(id);
+        const d = await SaleService.getById(id);
+        expect(d.returns[0]).toMatchObject({ refund: "0.00", to_advance: "180.00" });
+        expect(d.payments.map((p) => [p.direction, p.kept_as_advance])).toEqual([
+            ["INCOMING", false],
+            ["OUTGOING", true],
+        ]);
+    });
+
+    test("a cancel shows as the sale's last return, flagged", async () => {
+        const sale = await sell(0);
+        await SaleReturnService.cancel(
+            sale.id,
+            cancelSaleSchema.parse({ return_date: day, reason: "Wrong customer" }),
+            actor,
+        );
+        const d = await SaleService.getById(sale.id);
+        expect(d.payments).toEqual([]);
+        expect(d.returns.map((r) => [r.reason, r.cancel])).toEqual([["Wrong customer", true]]);
     });
 });
 
@@ -590,6 +757,10 @@ describe("SaleService kinds", () => {
 
     afterAll(async () => {
         const all = Object.values(items);
+        await prisma.saleReturnItem.deleteMany({
+            where: { sale_return: { sale_id: { in: saleIds } } },
+        });
+        await prisma.saleReturn.deleteMany({ where: { sale_id: { in: saleIds } } });
         await prisma.saleItem.deleteMany({ where: { sale_id: { in: saleIds } } });
         await prisma.sale.deleteMany({ where: { id: { in: saleIds } } });
         await prisma.stockUnit.deleteMany({
@@ -715,6 +886,60 @@ describe("SaleService kinds", () => {
             items: [{ item_id: items.plain, quantity: 1, unit: "KG", unit_price: 9 }],
         });
         expect(parsed.kind).toBe("STOCK");
+    });
+
+    test("status filter WAITING_SCAN lists QR sales that still have packs to scan", async () => {
+        // Earlier tests used up most sealed bottles; add a few so every sale below can be made and scanned.
+        const lot = await prisma.purchaseItem.create({
+            data: {
+                purchase_id: purchaseId,
+                item_id: items.coded,
+                quantity: 4,
+                unit: "UNIT",
+                base_quantity: 4,
+                unit_count: 4,
+                unit_price: 100,
+                total_price: 400,
+            },
+        });
+        await prisma.stockUnit.createMany({
+            data: Array.from({ length: 4 }, () => ({
+                purchase_item_id: lot.id,
+                status: "BOUND" as const,
+            })),
+        });
+        const scanOne = async (sale_id: string) => {
+            const sealed = await prisma.stockUnit.findFirstOrThrow({
+                where: { status: "BOUND", purchase_item: { item_id: items.coded } },
+            });
+            await SaleScanService.scan(sale_id, sealed.id, actor);
+        };
+        const half = await sell("CODED", [bottles(2)]);
+        await scanOne(half.id);
+        const none = await sell("CODED", [bottles(1)]);
+        const done = await sell("CODED", [bottles(1)]);
+        await scanOne(done.id);
+        const gone = await sell("CODED", [bottles(1)]);
+        await SaleReturnService.cancel(
+            gone.id,
+            cancelSaleSchema.parse({ return_date: new Date(), reason: "Changed their mind" }),
+            actor,
+        );
+        const stock = await sell(
+            "STOCK",
+            [{ item_id: items.plain, quantity: 1, unit: "KG", unit_price: 9 }],
+            { warehouse_id: wh },
+        );
+
+        const { sales } = await SaleService.getAll({
+            page: 1,
+            limit: 100,
+            status: "WAITING_SCAN",
+        } as never);
+        const got = sales.map((s) => s.id);
+        expect(got).toContain(half.id);
+        expect(got).toContain(none.id);
+        for (const other of [done.id, gone.id, stock.id]) expect(got).not.toContain(other);
     });
 
     test("a unit used on a sale line can't be deleted", async () => {

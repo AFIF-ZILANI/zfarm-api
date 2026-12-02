@@ -61,8 +61,21 @@ export const sellableQuerySchema = z
         path: ["warehouse_id"],
     });
 
-// Extended from the summary shape so the two filter sets can never drift.
-export const listSalesQuerySchema = paginationQuerySchema.extend(salesSummaryQuerySchema.shape);
+/** The list's status filter. Money statuses read the sale as lib/sale-money.ts does (true paid and due, net of
+ * returns); a sale returned in full is none of UNPAID / PART_PAID / PAID. WAITING_SCAN = QR sales with packs still to scan. */
+export const saleListStatusSchema = z.enum([
+    "UNPAID",
+    "PART_PAID",
+    "PAID",
+    "CANCELLED",
+    "WAITING_SCAN",
+]);
+
+// Extended from the summary shape so the two filter sets can never drift; status is the list's own -- the KPI
+// row is the whole set and takes no status.
+export const listSalesQuerySchema = paginationQuerySchema
+    .extend(salesSummaryQuerySchema.shape)
+    .extend({ status: saleListStatusSchema.optional() });
 
 export type CreateSaleInput = z.infer<typeof createSaleSchema> & { recorded_by_id: string };
 export type ListSalesQuery = z.infer<typeof listSalesQuerySchema>;
