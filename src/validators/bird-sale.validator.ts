@@ -3,6 +3,9 @@ import { paginationQuerySchema } from "@lib/pagination";
 
 export const createBirdSaleSchema = z
     .object({
+        // One per attempt, sent by the web form: a resend (double click, two tabs) gets back the bird sale
+        // that attempt already saved instead of saving another.
+        client_key: z.string().uuid().optional(),
         batch_id: z.string().uuid(),
         // One house, or a split across several: give house_id for a single-house sale, or houses
         // with how many birds came from each. Exactly one of the two.

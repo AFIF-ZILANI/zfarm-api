@@ -23,6 +23,9 @@ export const createSaleSchema = z
         // Defaults to STOCK so a client from before kinds (an old web bundle) still records stock sales; anything
         // else it sends is then refused by the kind check rather than mis-recorded.
         kind: saleKindSchema.default("STOCK"),
+        // One per attempt, sent by the web form: a resend (double click, two tabs) gets back the sale
+        // that attempt already saved instead of saving another.
+        client_key: z.string().uuid().optional(),
         // Optional: the batch whose books this sale belongs to (litter after the flock is sold).
         batch_id: z.string().uuid().optional(),
         customer_id: z.string().uuid().optional(),

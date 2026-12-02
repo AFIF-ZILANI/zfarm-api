@@ -314,6 +314,108 @@ describe("SaleService stock", () => {
     });
 });
 
+describe("SaleService client_key", () => {
+    let wh: string;
+    let item: string;
+    let actor: string;
+    const saleIds: string[] = [];
+    const sell = (quantity: number, over: Record<string, unknown> = {}) =>
+        SaleService.create({
+            kind: "STOCK",
+            sale_date: new Date(),
+            warehouse_id: wh,
+            paid_amount: 0,
+            recorded_by_id: actor,
+            items: [{ item_id: item, quantity, unit: "BAG", unit_price: 10 }],
+            ...over,
+        } as never);
+    const onHand = () =>
+        prisma
+            .$transaction((tx) => getItemLocationBalance(tx, item, "WAREHOUSE", wh))
+            .then((d) => d.toNumber());
+
+    beforeAll(async () => {
+        wh = await sharedWarehouseId();
+        item = (
+            await prisma.item.create({
+                data: {
+                    name: `Key Sale ${crypto.randomUUID()}`,
+                    normalized_key: `key sale ${crypto.randomUUID()}`,
+                    category: "OTHER",
+                    unit: "BAG",
+                },
+            })
+        ).id;
+        actor = (
+            await prisma.profiles.create({
+                data: {
+                    name: "Key Sale Actor",
+                    mobile: `+880${Math.floor(1e9 + Math.random() * 8e9)}`,
+                    role: "ADMIN",
+                },
+            })
+        ).id;
+        await seedStock(item, wh, 20);
+    });
+
+    afterAll(async () => {
+        await prisma.saleItem.deleteMany({ where: { sale_id: { in: saleIds } } });
+        await prisma.sale.deleteMany({ where: { id: { in: saleIds } } });
+        await prisma.stockLedger.deleteMany({ where: { item_id: item } });
+        await prisma.item.delete({ where: { id: item } });
+        await purgeAuditLog({ where: { changed_by_id: actor } });
+        await prisma.profiles.delete({ where: { id: actor } });
+    });
+
+    test("same client_key twice saves one sale and deducts stock once", async () => {
+        const key = crypto.randomUUID();
+        const before = await onHand();
+        const a = await sell(2, { client_key: key });
+        saleIds.push(a!.id);
+        const b = await sell(2, { client_key: key });
+        expect(b!.id).toBe(a!.id);
+        // A repeat comes back shaped like a fresh create.
+        expect(b!.items).toHaveLength(1);
+        expect(b!.items[0]!.item).toBeTruthy();
+        expect(await prisma.sale.count({ where: { client_key: key } })).toBe(1);
+        expect(before - (await onHand())).toBe(2);
+    });
+
+    test("two concurrent sends with one key save once", async () => {
+        const key = crypto.randomUUID();
+        const before = await onHand();
+        const [a, b] = await Promise.all([
+            sell(1, { client_key: key }),
+            sell(1, { client_key: key }),
+        ]);
+        saleIds.push(a!.id);
+        expect(a!.id).toBe(b!.id);
+        expect(await prisma.sale.count({ where: { client_key: key } })).toBe(1);
+        expect(before - (await onHand())).toBe(1);
+    });
+
+    test("no client_key still saves every time", async () => {
+        const a = await sell(1);
+        const b = await sell(1);
+        saleIds.push(a!.id, b!.id);
+        expect(b!.id).not.toBe(a!.id);
+    });
+
+    test("client_key must be a uuid", () => {
+        const base = {
+            sale_date: new Date(),
+            warehouse_id: crypto.randomUUID(),
+            items: [{ item_id: crypto.randomUUID(), quantity: 1, unit: "BAG", unit_price: 10 }],
+        };
+        expect(
+            createSaleSchema.safeParse({ ...base, client_key: crypto.randomUUID() }).success,
+        ).toBe(true);
+        expect(createSaleSchema.safeParse({ ...base, client_key: "not-a-uuid" }).success).toBe(
+            false,
+        );
+    });
+});
+
 describe("SaleService kinds", () => {
     let wh: string;
     let actor: string;

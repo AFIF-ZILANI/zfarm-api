@@ -5,6 +5,7 @@ import { recordPaidAtCreate, requirePaidInstrument } from "@lib/paid-at-create";
 import { Prisma } from "../../prisma/generated/prisma/client";
 import { AppError } from "@lib/app-error";
 import { handlePrismaWriteError } from "@lib/prisma-errors";
+import { findByClientKey } from "@lib/client-key";
 import { toSkipTake, buildMeta } from "@lib/pagination";
 import { toBaseQuantity } from "@lib/unit-conversion";
 import { getItemLocationBalance } from "@lib/stock-balance";
@@ -308,8 +309,8 @@ export const SaleService = {
             "SALE",
         );
 
-        try {
-            return await prisma.$transaction(async (tx) => {
+        const save = () =>
+            prisma.$transaction(async (tx) => {
                 if (data.batch_id !== undefined) await assertBatchOpen(tx, data.batch_id);
                 await checkKind(tx, data);
                 const sale = await tx.sale.create({
@@ -322,6 +323,7 @@ export const SaleService = {
                         due_amount: total,
                         recorded_by_id: data.recorded_by_id,
                         kind: data.kind,
+                        ...(data.client_key !== undefined && { client_key: data.client_key }),
                         ...(data.kind === "STOCK" && { warehouse_id: data.warehouse_id! }),
                         ...(data.discount_type !== undefined && {
                             discount_type: data.discount_type,
@@ -376,6 +378,14 @@ export const SaleService = {
 
                 return tx.sale.findUniqueOrThrow({ where: { id: sale.id }, include });
             });
+        const { client_key } = data;
+        try {
+            return client_key === undefined
+                ? await save()
+                : await findByClientKey(
+                      () => prisma.sale.findUnique({ where: { client_key }, include }),
+                      save,
+                  );
         } catch (err) {
             return handlePrismaWriteError(err);
         }

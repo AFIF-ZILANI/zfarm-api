@@ -46,6 +46,9 @@ const isNoBill = (t: string) => (NO_BILL_REFS as readonly string[]).includes(t);
 
 export const createPaymentSchema = z
     .object({
+        // One per attempt, sent by the web form: a resend (double click, two tabs) gets back the payment
+        // that attempt already saved instead of saving another.
+        client_key: z.string().uuid().optional(),
         // Payment.amount is numeric(10,2): less would be stored as 0, more wouldn't store at all.
         amount: z.coerce
             .number()

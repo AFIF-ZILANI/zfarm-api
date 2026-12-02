@@ -5,6 +5,7 @@ import { assertHouseActive } from "@lib/active-guards";
 import { Prisma } from "../../prisma/generated/prisma/client";
 import { AppError } from "@lib/app-error";
 import { handlePrismaWriteError } from "@lib/prisma-errors";
+import { findByClientKey } from "@lib/client-key";
 import { toSkipTake, buildMeta } from "@lib/pagination";
 import type {
     BirdSalesSummaryQuery,
@@ -90,8 +91,19 @@ export const BirdSaleService = {
      * BatchHouseBalance in the same transaction -- the third of the "only
      * three things allowed to touch that balance" (batch-management-design.md). */
     async create(data: CreateBirdSaleInput) {
+        const save = () => prisma.$transaction((tx) => BirdSaleService.createIn(tx, data));
+        const { client_key } = data;
         try {
-            return await prisma.$transaction((tx) => BirdSaleService.createIn(tx, data));
+            return client_key === undefined
+                ? await save()
+                : await findByClientKey(
+                      () =>
+                          prisma.birdSale.findUnique({
+                              where: { client_key },
+                              include: withHouses,
+                          }),
+                      save,
+                  );
         } catch (err) {
             return handlePrismaWriteError(err);
         }
@@ -158,6 +170,7 @@ export const BirdSaleService = {
                 discount_amount,
                 due_amount,
                 recorded_by_id: data.recorded_by_id,
+                ...(data.client_key !== undefined && { client_key: data.client_key }),
                 ...(data.customer_id !== undefined && { customer_id: data.customer_id }),
                 ...(data.male_count !== undefined && { male_count: data.male_count }),
                 ...(data.female_count !== undefined && { female_count: data.female_count }),
