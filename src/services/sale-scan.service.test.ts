@@ -12,7 +12,13 @@ describe("SaleScanService", () => {
     let y: { id: string; name: string };
     let plain: string;
     // saleA: X x 2, saleB: X x 1 (stays waiting), saleC: X x 1 (the race), stockSale: not QR
-    const sale: Record<"a" | "b" | "c" | "stock", string> = { a: "", b: "", c: "", stock: "" };
+    const sale: Record<"a" | "b" | "c" | "d" | "stock", string> = {
+        a: "",
+        b: "",
+        c: "",
+        d: "",
+        stock: "",
+    };
     let lot1: string[]; // three sealed X bottles, 100 each (lot of 300 in 3)
     let raceUnits: string[]; // two more sealed X bottles
     let openedX: string; // an opened X bottle
@@ -237,5 +243,21 @@ describe("SaleScanService", () => {
         const attempt = SaleScanService.scan(sale.b, unit, actor);
         await expect(attempt).rejects.toMatchObject({ status: 409 });
         await expect(attempt).rejects.toThrow("Equipment can't be sold yet");
+    });
+
+    test("each scan adds the bottle's cost to its line; a repeat adds nothing", async () => {
+        // A lot of 4 bottles bought for 400: 100 a bottle.
+        const bottles = await lotOf(x.id, 4);
+        sale.d = await codedSale(3);
+        const cost = async () =>
+            (await prisma.saleItem.findFirstOrThrow({ where: { sale_id: sale.d } })).cost_total;
+        // A CODED line starts at nothing; bottles add on scan.
+        expect((await cost())?.toFixed(2)).toBe("0.00");
+        await SaleScanService.scan(sale.d, bottles[0]!, actor);
+        expect((await cost())?.toFixed(2)).toBe("100.00");
+        await SaleScanService.scan(sale.d, bottles[0]!, actor);
+        expect((await cost())?.toFixed(2)).toBe("100.00");
+        await SaleScanService.scan(sale.d, bottles[1]!, actor);
+        expect((await cost())?.toFixed(2)).toBe("200.00");
     });
 });

@@ -13,6 +13,7 @@ import { getItemLocationBalance } from "@lib/stock-balance";
 import { SaleScanService } from "./sale-scan.service";
 import { createLookupService } from "@lib/lookup-factory";
 import { createSaleSchema } from "@validators/sale.validator";
+import type { Prisma } from "../../prisma/generated/prisma/client";
 
 let itemId: string;
 let warehouseId: string;
@@ -820,5 +821,130 @@ describe("SaleService kinds", () => {
         } finally {
             await prisma.itemUnit.delete({ where: { id: bag.id } });
         }
+    });
+});
+
+describe("SaleService cost", () => {
+    let wh: string;
+    let actor: string;
+    let bought: string;
+    let neverBought: string;
+    let litter: string;
+    let purchaseId: string;
+    const saleIds: string[] = [];
+    const item = (name: string, over: Record<string, unknown> = {}) =>
+        prisma.item
+            .create({
+                data: {
+                    name: `${name} ${crypto.randomUUID()}`,
+                    normalized_key: `${name.toLowerCase()} ${crypto.randomUUID()}`,
+                    category: "OTHER",
+                    unit: "BAG",
+                    ...over,
+                },
+            })
+            .then((i) => i.id);
+    const sell = async (kind: "STOCK" | "FARM_MADE", items: Record<string, unknown>[]) => {
+        const sale = await SaleService.create({
+            kind,
+            sale_date: new Date(),
+            ...(kind === "STOCK" && { warehouse_id: wh }),
+            paid_amount: 0,
+            recorded_by_id: actor,
+            items,
+        } as never);
+        saleIds.push(sale!.id);
+        return sale!.items;
+    };
+    const costs = (lines: { item_id: string; cost_total: Prisma.Decimal | null }[]) =>
+        lines.map((l) => l.cost_total?.toFixed(2) ?? null);
+
+    beforeAll(async () => {
+        wh = await sharedWarehouseId();
+        actor = (
+            await prisma.profiles.create({
+                data: {
+                    name: "Sale Cost Actor",
+                    mobile: `+880${Math.floor(1e9 + Math.random() * 8e9)}`,
+                    role: "ADMIN",
+                },
+            })
+        ).id;
+        bought = await item("Costed");
+        neverBought = await item("Never Costed");
+        litter = await item("Cost Litter", { category: "WASTE", unit: "KG", is_farm_made: true });
+        await seedStock(bought, wh, 20);
+        await seedStock(neverBought, wh, 20);
+        // 10 BAG for 1000 plus a 100 charge: landed 1100, 110 a bag.
+        purchaseId = (
+            await prisma.purchase.create({
+                data: {
+                    warehouse_id: wh,
+                    purchase_date: new Date(),
+                    total_amount: 1000,
+                    paid_amount: 0,
+                    due_amount: 1000,
+                    recorded_by_id: actor,
+                },
+            })
+        ).id;
+        await prisma.purchaseItem.create({
+            data: {
+                purchase_id: purchaseId,
+                item_id: bought,
+                quantity: 10,
+                unit: "BAG",
+                base_quantity: 10,
+                unit_price: 100,
+                total_price: 1000,
+            },
+        });
+        await prisma.expense.create({
+            data: {
+                purchase_id: purchaseId,
+                category: "TRANSPORT",
+                cost_type: "STOCK",
+                amount: 100,
+                date: new Date(),
+                recorded_by_id: actor,
+            },
+        });
+    });
+
+    afterAll(async () => {
+        await prisma.saleItem.deleteMany({ where: { sale_id: { in: saleIds } } });
+        await prisma.sale.deleteMany({ where: { id: { in: saleIds } } });
+        await prisma.stockLedger.deleteMany({ where: { item_id: { in: [bought, neverBought] } } });
+        await prisma.expense.deleteMany({ where: { purchase_id: purchaseId } });
+        await prisma.purchaseItem.deleteMany({ where: { purchase_id: purchaseId } });
+        await prisma.purchase.delete({ where: { id: purchaseId } });
+        await prisma.item.deleteMany({ where: { id: { in: [bought, neverBought, litter] } } });
+        await purgeAuditLog({ where: { changed_by_id: actor } });
+        await prisma.profiles.delete({ where: { id: actor } });
+    });
+
+    test("a stock line costs its base quantity at the landed average; never-bought is unknown", async () => {
+        const lines = await sell("STOCK", [
+            { item_id: bought, quantity: 2, unit: "BAG", unit_price: 150 },
+            { item_id: neverBought, quantity: 1, unit: "BAG", unit_price: 50 },
+        ]);
+        const of = (id: string) => costs(lines.filter((l) => l.item_id === id));
+        expect(of(bought)).toEqual(["220.00"]);
+        expect(of(neverBought)).toEqual([null]);
+    });
+
+    test("two lines of one item each carry their own cost", async () => {
+        const lines = await sell("STOCK", [
+            { item_id: bought, quantity: 1, unit: "BAG", unit_price: 150 },
+            { item_id: bought, quantity: 3, unit: "BAG", unit_price: 150 },
+        ]);
+        expect(costs(lines).sort()).toEqual(["110.00", "330.00"]);
+    });
+
+    test("a farm-made line costs nothing", async () => {
+        const lines = await sell("FARM_MADE", [
+            { item_id: litter, quantity: 500, unit: "KG", unit_price: 2 },
+        ]);
+        expect(costs(lines)).toEqual(["0.00"]);
     });
 });

@@ -1605,6 +1605,9 @@ model SaleItem {
   discount_type  DiscountType?
   discount_value Decimal?      @db.Decimal(10, 2)
   total_price    Decimal       @db.Decimal(10, 2)
+  // What the stock that left on this line cost (landed). Null = the item has no purchase history, so unknown;
+  // CODED lines grow by one bottle's cost per scan.
+  cost_total     Decimal?      @db.Decimal(12, 2)
 
   stockUnits StockUnit[]
 
