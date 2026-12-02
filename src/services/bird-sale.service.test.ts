@@ -2,6 +2,7 @@ import { describe, test, expect, beforeAll, afterAll } from "bun:test";
 import prisma from "@lib/db";
 import { BatchService } from "./batch.service";
 import { BirdSaleService } from "./bird-sale.service";
+import { PaymentService } from "./payment.service";
 import { createBirdSaleSchema } from "@validators/bird-sale.validator";
 import { houseNumber, sharedInstrumentId, purgeAuditLog } from "@lib/test-fixtures";
 
@@ -401,5 +402,104 @@ describe("BirdSaleService", () => {
             2,
         );
         expect(parseFloat(after.total_due) - parseFloat(before.total_due)).toBeCloseTo(60, 2);
+    });
+
+    test("list and detail rows carry the true paid and due, payments made later included", async () => {
+        const batch = await newRunningBatch(100);
+        const account = await sharedInstrumentId();
+        const sale = await BirdSaleService.create({
+            batch_id: batch.id,
+            house_id: houseId,
+            sale_date: new Date(),
+            grade: "HIGH",
+            birds_count: 10,
+            dholta_in_g: 0,
+            total_katha: 1,
+            total_weight: 20,
+            net_weight: 20,
+            price_per_kg: 50, // 1000
+            discount_amount: 100, // owed 900
+            paid_amount: 300,
+            paid_to_instrument_id: account,
+            recorded_by_id: profileId,
+        });
+        createdSaleIds.push(sale!.id);
+        await PaymentService.create({
+            ref_type: "BIRD_SALE",
+            ref_id: sale!.id,
+            amount: 200,
+            payment_date: new Date(),
+            to_instrument_id: account,
+        });
+
+        const detail = await BirdSaleService.getById(sale!.id);
+        expect([detail.paid, detail.due]).toEqual(["500.00", "400.00"]);
+        // The stored snapshot is still in the response for old clients.
+        expect(detail.paid_amount.toNumber()).toBe(0);
+        expect(detail.due_amount.toNumber()).toBe(900);
+
+        const { birdSales } = await BirdSaleService.getAll({ page: 1, limit: 100 });
+        const row = birdSales.find((s) => s.id === sale!.id)!;
+        expect([row.paid, row.due]).toEqual(["500.00", "400.00"]);
+    });
+
+    describe("client_key", () => {
+        const sellBirds = (batch_id: string, birds_count: number, client_key?: string) =>
+            BirdSaleService.create({
+                batch_id,
+                house_id: houseId,
+                sale_date: new Date(),
+                grade: "HIGH",
+                birds_count,
+                dholta_in_g: 100,
+                total_katha: 2,
+                total_weight: 20,
+                net_weight: 19,
+                price_per_kg: 100,
+                paid_amount: 0,
+                recorded_by_id: profileId,
+                ...(client_key !== undefined && { client_key }),
+            });
+        const birdsLeft = async (batch_id: string) =>
+            (
+                await prisma.batchHouseBalance.findUnique({
+                    where: { batch_id_house_id: { batch_id, house_id: houseId } },
+                })
+            )?.quantity;
+
+        test("same client_key twice saves one bird sale and takes the birds out once", async () => {
+            const batch = await newRunningBatch(100);
+            const key = crypto.randomUUID();
+            const a = await sellBirds(batch.id, 10, key);
+            createdSaleIds.push(a!.id);
+            const b = await sellBirds(batch.id, 10, key);
+            expect(b!.id).toBe(a!.id);
+            // A repeat comes back shaped like a fresh create.
+            expect(b!.houses).toHaveLength(1);
+            expect(await prisma.birdSale.count({ where: { client_key: key } })).toBe(1);
+            expect(await birdsLeft(batch.id)).toBe(90);
+        });
+
+        test("two concurrent sends with one key save once, even when the house holds exactly that many birds", async () => {
+            const batch = await newRunningBatch(10);
+            const key = crypto.randomUUID();
+            const [a, b] = await Promise.all([
+                sellBirds(batch.id, 10, key),
+                sellBirds(batch.id, 10, key),
+            ]);
+            createdSaleIds.push(a!.id);
+            expect(a!.id).toBe(b!.id);
+            expect(await prisma.birdSale.count({ where: { client_key: key } })).toBe(1);
+            expect(await birdsLeft(batch.id)).toBe(0);
+        });
+
+        test("no client_key still saves every time", async () => {
+            const batch = await newRunningBatch(100);
+            const a = await sellBirds(batch.id, 10);
+            const b = await sellBirds(batch.id, 10);
+            createdSaleIds.push(a!.id, b!.id);
+            expect(b!.id).not.toBe(a!.id);
+            expect(await birdsLeft(batch.id)).toBe(80);
+        });
     });
 });

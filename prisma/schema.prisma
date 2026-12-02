@@ -1581,6 +1581,8 @@ model Sale {
   recorded_by_id String
   recorded_by    Profiles      @relation(fields: [recorded_by_id], references: [id])
   created_at     DateTime      @default(now())
+  // Set by the web form once per attempt, so a resent request (double click, two tabs) returns this row instead of saving another.
+  client_key     String?       @unique
 
   items SaleItem[]
 
@@ -1639,6 +1641,8 @@ model BirdSale {
   recorded_by_id      String
   recorded_by         Profiles   @relation(fields: [recorded_by_id], references: [id])
   created_at          DateTime   @default(now())
+  // See Sale.client_key.
+  client_key          String?    @unique
 
   ingestedSale IngestedSale?
   houses       BirdSaleHouse[]
@@ -1744,6 +1748,8 @@ model Payment {
   handled_by         Profiles?          @relation(fields: [handled_by_id], references: [id])
   note               String?
   created_at         DateTime           @default(now())
+  // See Sale.client_key.
+  client_key         String?            @unique
 
   /// LOAN installments: the interest part, when it was a cost of its own.
   loan_interest Expense?

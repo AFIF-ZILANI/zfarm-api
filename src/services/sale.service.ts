@@ -5,12 +5,14 @@ import { recordPaidAtCreate, requirePaidInstrument } from "@lib/paid-at-create";
 import { Prisma } from "../../prisma/generated/prisma/client";
 import { AppError } from "@lib/app-error";
 import { handlePrismaWriteError } from "@lib/prisma-errors";
+import { findByClientKey } from "@lib/client-key";
 import { toSkipTake, buildMeta } from "@lib/pagination";
 import { toBaseQuantity } from "@lib/unit-conversion";
 import { getItemLocationBalance } from "@lib/stock-balance";
 import { StockLedgerService } from "@services/stock-ledger.service";
 import { isNonDepleting } from "@lib/coded-stock";
 import { computeDiscount } from "@lib/discount";
+import { saleMoney, moneyFields } from "@lib/sale-money";
 import { soldBottles } from "@services/sale-scan.service";
 import type {
     CreateSaleInput,
@@ -126,10 +128,17 @@ export const SaleService = {
             }),
             prisma.sale.count({ where }),
         ]);
-        const scanned = await scannedByLine(sales.flatMap((s) => s.items.map((l) => l.id)));
+        const [scanned, paid] = await Promise.all([
+            scannedByLine(sales.flatMap((s) => s.items.map((l) => l.id))),
+            saleMoney(
+                prisma,
+                sales.map((s) => s.id),
+            ),
+        ]);
         return {
             sales: sales.map((s) => ({
                 ...s,
+                ...moneyFields(paid, s.id),
                 // QR sales only: how many bottles the sale needs and how many have been scanned out so far.
                 scan:
                     s.kind === "CODED"
@@ -190,9 +199,13 @@ export const SaleService = {
         });
         if (!sale) throw AppError.notFound("Sale");
         const lineIds = sale.items.map((l) => l.id);
-        const scanned = await scannedByLine(lineIds);
+        const [scanned, paid] = await Promise.all([
+            scannedByLine(lineIds),
+            saleMoney(prisma, [id]),
+        ]);
         return {
             ...sale,
+            ...moneyFields(paid, id),
             items: sale.items.map((l) => ({ ...l, scanned: scanned.get(l.id) ?? 0 })),
             bottles: sale.kind === "CODED" ? await soldBottles(lineIds) : [],
         };
@@ -308,8 +321,8 @@ export const SaleService = {
             "SALE",
         );
 
-        try {
-            return await prisma.$transaction(async (tx) => {
+        const save = () =>
+            prisma.$transaction(async (tx) => {
                 if (data.batch_id !== undefined) await assertBatchOpen(tx, data.batch_id);
                 await checkKind(tx, data);
                 const sale = await tx.sale.create({
@@ -322,6 +335,7 @@ export const SaleService = {
                         due_amount: total,
                         recorded_by_id: data.recorded_by_id,
                         kind: data.kind,
+                        ...(data.client_key !== undefined && { client_key: data.client_key }),
                         ...(data.kind === "STOCK" && { warehouse_id: data.warehouse_id! }),
                         ...(data.discount_type !== undefined && {
                             discount_type: data.discount_type,
@@ -376,6 +390,14 @@ export const SaleService = {
 
                 return tx.sale.findUniqueOrThrow({ where: { id: sale.id }, include });
             });
+        const { client_key } = data;
+        try {
+            return client_key === undefined
+                ? await save()
+                : await findByClientKey(
+                      () => prisma.sale.findUnique({ where: { client_key }, include }),
+                      save,
+                  );
         } catch (err) {
             return handlePrismaWriteError(err);
         }

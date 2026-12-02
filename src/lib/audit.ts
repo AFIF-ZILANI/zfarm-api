@@ -1,7 +1,7 @@
 import type { Prisma } from "../../prisma/generated/prisma/client";
 import prisma from "@lib/db";
 
-type Db = Prisma.TransactionClient | typeof prisma;
+export type Db = Prisma.TransactionClient | typeof prisma;
 
 export type AuditEntry = {
     table: string;

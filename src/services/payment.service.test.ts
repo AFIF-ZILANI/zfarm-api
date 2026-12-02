@@ -358,4 +358,45 @@ describe("PaymentService", () => {
         const rows = await PaymentService.paidByRef("SALE");
         expect(rows.find((r) => r.ref_id === id)?.total_paid).toBe("30");
     });
+
+    describe("client_key", () => {
+        const payOn = (ref_id: string, amount: number, client_key?: string) =>
+            PaymentService.create({
+                amount,
+                payment_date: new Date(),
+                ref_type: "SALE",
+                ref_id,
+                to_instrument_id: toInstrumentId,
+                ...(client_key !== undefined && { client_key }),
+            });
+
+        test("same client_key twice saves one payment", async () => {
+            const id = await makeSale(100);
+            const key = crypto.randomUUID();
+            const a = await payOn(id, 40, key);
+            createdPaymentIds.push(a!.id);
+            const b = await payOn(id, 40, key);
+            expect(b!.id).toBe(a!.id);
+            expect(await prisma.payment.count({ where: { client_key: key } })).toBe(1);
+            expect((await PaymentService.outstandingForRef("SALE", id)).toString()).toBe("60");
+        });
+
+        test("two concurrent sends with one key save once, even when the payment settles the bill", async () => {
+            const id = await makeSale(100);
+            const key = crypto.randomUUID();
+            const [a, b] = await Promise.all([payOn(id, 100, key), payOn(id, 100, key)]);
+            createdPaymentIds.push(a!.id);
+            expect(a!.id).toBe(b!.id);
+            expect(await prisma.payment.count({ where: { client_key: key } })).toBe(1);
+            expect((await PaymentService.outstandingForRef("SALE", id)).toString()).toBe("0");
+        });
+
+        test("no client_key still saves every time", async () => {
+            const id = await makeSale(100);
+            const a = await payOn(id, 10);
+            const b = await payOn(id, 10);
+            createdPaymentIds.push(a!.id, b!.id);
+            expect(b!.id).not.toBe(a!.id);
+        });
+    });
 });

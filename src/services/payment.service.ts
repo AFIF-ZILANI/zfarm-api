@@ -4,6 +4,7 @@ import { NEVER_OWED_EXPENSE_CATEGORIES } from "@lib/paid-at-create";
 import { Prisma, type SplitMove } from "../../prisma/generated/prisma/client";
 import { AppError } from "@lib/app-error";
 import { handlePrismaWriteError } from "@lib/prisma-errors";
+import { findByClientKey } from "@lib/client-key";
 import { toSkipTake, buildMeta } from "@lib/pagination";
 import {
     NO_BILL_REFS,
@@ -188,8 +189,15 @@ export const PaymentService = {
     },
 
     async create(data: CreatePaymentInput) {
+        const save = () => prisma.$transaction((tx) => writePayment(tx, data));
+        const { client_key } = data;
         try {
-            return await prisma.$transaction((tx) => writePayment(tx, data));
+            return client_key === undefined
+                ? await save()
+                : await findByClientKey(
+                      () => prisma.payment.findUnique({ where: { client_key } }),
+                      save,
+                  );
         } catch (err) {
             return handlePrismaWriteError(err);
         }
@@ -334,6 +342,7 @@ export async function writePayment(tx: Prisma.TransactionClient, data: PaymentWr
                 handled_by_id: data.handled_by_id,
             }),
             ...(data.note !== undefined && { note: data.note }),
+            ...(data.client_key !== undefined && { client_key: data.client_key }),
             ...(data.supplier_payment_id !== undefined && {
                 supplier_payment_id: data.supplier_payment_id,
             }),
