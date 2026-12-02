@@ -42,10 +42,20 @@ const saleSelect = {
     sale_date: true,
     customer: { select: { profile: { select: { name: true } } } },
     items: {
-        select: { id: true, item_id: true, quantity: true, item: { select: { name: true } } },
+        select: {
+            id: true,
+            item_id: true,
+            quantity: true,
+            returned_quantity: true,
+            item: { select: { name: true } },
+        },
     },
 } satisfies Prisma.SaleSelect;
 type SelectedSale = Prisma.SaleGetPayload<{ select: typeof saleSelect }>;
+
+/** Packs still to go out on a line: what was sold less what came back on returns (scanned or not). */
+const toScan = (l: { quantity: Prisma.Decimal; returned_quantity: Prisma.Decimal }) =>
+    l.quantity.minus(l.returned_quantity).toNumber();
 
 /** The status words a refused scan shows, for statuses with no message of their own. */
 const statusWords = (status: string) => status.toLowerCase().replace("_", " ");
@@ -73,7 +83,7 @@ async function withCounts(sales: SelectedSale[]) {
             lines: s.items.map((l) => ({
                 id: l.id,
                 item_name: l.item.name,
-                quantity: l.quantity.toNumber(),
+                quantity: toScan(l),
                 scanned: scanned.get(l.id) ?? 0,
             })),
         }),
@@ -107,10 +117,8 @@ export const SaleScanService = {
                     line_id: line.id,
                     item_name: line.item.name,
                     scanned: scanned.get(line.id) ?? 0,
-                    quantity: line.quantity.toNumber(),
-                    sale_done: sale.items.every(
-                        (l) => (scanned.get(l.id) ?? 0) >= l.quantity.toNumber(),
-                    ),
+                    quantity: toScan(line),
+                    sale_done: sale.items.every((l) => (scanned.get(l.id) ?? 0) >= toScan(l)),
                 };
             };
 
@@ -140,15 +148,14 @@ export const SaleScanService = {
             let line: (typeof lines)[number] | undefined;
             for (const l of lines) {
                 if (
-                    (await tx.stockUnit.count({ where: { sale_item_id: l.id } })) <
-                    l.quantity.toNumber()
+                    (await tx.stockUnit.count({ where: { sale_item_id: l.id } })) < toScan(l)
                 ) {
                     line = l;
                     break;
                 }
             }
             if (!line) {
-                const wanted = lines.reduce((sum, l) => sum + l.quantity.toNumber(), 0);
+                const wanted = lines.reduce((sum, l) => sum + toScan(l), 0);
                 throw AppError.conflict(`All ${wanted} ${itemName} packs are already scanned`);
             }
 

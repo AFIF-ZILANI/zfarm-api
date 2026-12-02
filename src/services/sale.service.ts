@@ -144,7 +144,12 @@ export const SaleService = {
                 scan:
                     s.kind === "CODED"
                         ? {
-                              needed: s.items.reduce((sum, l) => sum + l.quantity.toNumber(), 0),
+                              // Less what came back on returns.
+                              needed: s.items.reduce(
+                                  (sum, l) =>
+                                      sum + l.quantity.minus(l.returned_quantity).toNumber(),
+                                  0,
+                              ),
                               scanned: s.items.reduce(
                                   (sum, l) => sum + (scanned.get(l.id) ?? 0),
                                   0,

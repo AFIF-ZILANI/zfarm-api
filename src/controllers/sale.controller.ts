@@ -4,6 +4,8 @@ import { withHandler } from "@lib/helper";
 import { sendSuccess, sendList } from "@lib/response";
 import { getValid } from "@lib/valid";
 import { SaleService } from "@services/sale.service";
+import { SaleReturnService } from "@services/sale-return.service";
+import type { CreateSaleReturnInput } from "@validators/sale-return.validator";
 import type {
     CreateSaleInput,
     ListSalesQuery,
@@ -50,6 +52,17 @@ export const SaleController = {
             };
             const sale = await SaleService.create(body);
             return sendSuccess(c, sale, "Sale recorded", 201);
+        });
+    },
+
+    async createReturn(c: Context) {
+        return withHandler(c, async () => {
+            const saleReturn = await SaleReturnService.create(
+                c.req.param("id") ?? "",
+                getValid<CreateSaleReturnInput>(c, "json"),
+                await getActorId(c),
+            );
+            return sendSuccess(c, saleReturn, "Return recorded", 201);
         });
     },
 };

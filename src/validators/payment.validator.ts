@@ -19,6 +19,7 @@ export const PAYMENT_REF_TYPES = [
     "CUSTOMER_OPENING",
     "CUSTOMER_ADVANCE",
     "TAX_PAID",
+    "SALE_REFUND",
 ] as const;
 
 /** Cash-book rows with no bill behind them: ref_id is the payment's own id, never sent by a client. */
@@ -38,6 +39,7 @@ export const NO_BILL_REFS = [
  * See docs/payroll-ledger-bridge.md. LOAN is absent too: an installment goes through
  * POST /loans/:id/installments, which also books its interest. SUPPLIER_* are parts of a
  * supplier payment (POST /suppliers/:id/payments), CUSTOMER_* of a customer payment (POST /customers/:id/payments).
+ * SALE_REFUND is money given back on a sale return (POST /sales/:id/returns) and nowhere else.
  */
 const creatableRefType = z.enum(["SALE", "BIRD_SALE", "PURCHASE", "EXPENSE", ...NO_BILL_REFS]);
 const refType = z.enum(PAYMENT_REF_TYPES);

@@ -1,0 +1,326 @@
+import prisma from "@lib/db";
+import { AppError } from "@lib/app-error";
+import { audit } from "@lib/audit";
+import { assertBatchOpen } from "@lib/batch-guards";
+import { lockLot } from "@lib/coded-stock";
+import { lineCredit } from "@lib/return-math";
+import { bottleCost } from "@lib/sale-cost";
+import { saleMoney } from "@lib/sale-money";
+import { writePayment } from "@services/payment.service";
+import { StockLedgerService } from "@services/stock-ledger.service";
+import { lockBills } from "@services/supplier-payment.service";
+import { Prisma } from "../../prisma/generated/prisma/client";
+import type { CreateSaleReturnInput } from "@validators/sale-return.validator";
+
+/**
+ * Part of a saved sale coming back (docs/superpowers/specs/2026-12-02-regular-sales-cycle-design.md §5). A sale is
+ * never edited or deleted: a return puts the stock back where it left from, credits the sale, and settles money
+ * already paid beyond what was still owed -- refunded from an account, or kept as the customer's advance.
+ */
+
+type Tx = Prisma.TransactionClient;
+const D = (v: Prisma.Decimal | number) => new Prisma.Decimal(v);
+
+/** A line's quantity in its item's base unit -- the ledger's unit. Not toBaseQuantity: a deactivated item still
+ * comes back. */
+async function toBase(tx: Tx, item_id: string, unit: string | null, qty: Prisma.Decimal) {
+    const item = await tx.item.findUniqueOrThrow({ where: { id: item_id }, select: { unit: true } });
+    if (unit === null || unit === item.unit) return qty;
+    const conversion = await tx.itemUnit.findUnique({ where: { item_id_unit: { item_id, unit } } });
+    if (!conversion)
+        throw AppError.conflict(
+            `This item no longer converts from ${unit} -- add that unit back to the item first`,
+        );
+    return qty.times(conversion.factor_to_base);
+}
+
+export const SaleReturnService = {
+    async create(sale_id: string, input: CreateSaleReturnInput, actor_id: string) {
+        return prisma.$transaction(async (tx) => {
+            const owner = await tx.sale.findUnique({
+                where: { id: sale_id },
+                select: { customer_id: true },
+            });
+            if (!owner) throw AppError.notFound("Sale");
+            // Customer lock before the sale's, like every customer-money write.
+            if (owner.customer_id)
+                await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${"customer:" + owner.customer_id}, 0))`;
+            await lockBills(tx, [sale_id]);
+
+            const sale = await tx.sale.findUniqueOrThrow({
+                where: { id: sale_id },
+                include: { items: true },
+            });
+            if (sale.status === "CANCELLED")
+                throw AppError.conflict("This sale is cancelled -- nothing more can come back");
+            if (sale.batch_id) await assertBatchOpen(tx, sale.batch_id);
+            // A QR line's scan lock: a scan can't take a slot this return is counting.
+            if (sale.kind === "CODED")
+                await lockBills(
+                    tx,
+                    input.lines.map((l) => l.sale_item_id),
+                );
+
+            const byId = new Map(sale.items.map((l) => [l.id, l]));
+            const zero = D(0);
+            const planned = [];
+            for (const l of input.lines) {
+                const line = byId.get(l.sale_item_id);
+                if (!line) throw AppError.badRequest("A line named isn't on this sale");
+                const left = line.quantity.minus(line.returned_quantity);
+                let qty: Prisma.Decimal;
+                let bottles: string[] = [];
+                if (sale.kind === "CODED") {
+                    if (l.quantity !== undefined)
+                        throw AppError.badRequest(
+                            "Pick the bottles that came back, or how many packs not yet scanned to drop",
+                        );
+                    bottles = l.bottle_ids ?? [];
+                    if (bottles.length) {
+                        const found = await tx.stockUnit.count({
+                            where: { id: { in: bottles }, sale_item_id: line.id },
+                        });
+                        if (found !== bottles.length)
+                            throw AppError.badRequest("A bottle named wasn't sold on this line");
+                    }
+                    const unscanned = l.unscanned ?? 0;
+                    if (unscanned > 0) {
+                        const scanned = await tx.stockUnit.count({
+                            where: { sale_item_id: line.id },
+                        });
+                        const notScanned = left.minus(scanned);
+                        if (D(unscanned).greaterThan(notScanned))
+                            throw AppError.conflict(
+                                `Only ${notScanned.toString()} packs not yet scanned are left to return`,
+                            );
+                    }
+                    qty = D(bottles.length + unscanned);
+                } else {
+                    if (l.quantity === undefined || l.bottle_ids?.length || l.unscanned)
+                        throw AppError.badRequest("Enter how much of this line came back");
+                    qty = D(l.quantity);
+                }
+                if (qty.greaterThan(left))
+                    throw AppError.conflict(`Only ${left.toString()} left to return`);
+                planned.push({ line, qty, left, bottles });
+            }
+
+            // Credit: each line's share of the total, except the return that empties the sale takes what's left.
+            const linesSum = sale.items.reduce((s, l) => s.plus(l.total_price), zero);
+            const credits = planned.map((p) =>
+                lineCredit({
+                    lineTotal: p.line.total_price,
+                    lineQty: p.line.quantity,
+                    qty: p.qty,
+                    saleTotal: sale.total,
+                    linesSum,
+                }),
+            );
+            const backNow = new Map(planned.map((p) => [p.line.id, p.qty]));
+            const emptied = sale.items.every((l) =>
+                l.returned_quantity.plus(backNow.get(l.id) ?? zero).equals(l.quantity),
+            );
+            if (emptied) {
+                const rest = sale.total.minus(sale.returned_total);
+                const others = credits.slice(0, -1).reduce((s, c) => s.plus(c), zero);
+                credits[credits.length - 1] = rest.minus(others);
+            }
+            const credit = credits.reduce((s, c) => s.plus(c), zero);
+
+            // What was still owed before this return; the credit beyond it was paid and goes back.
+            const owedBefore = (await saleMoney(tx, [sale_id])).get(sale_id)!.due;
+            const excess = Prisma.Decimal.max(0, credit.minus(owedBefore));
+            const how = excess.greaterThan(0) ? input.money_back?.how : undefined;
+            if (excess.greaterThan(0) && !how)
+                throw AppError.badRequest("Say how the money goes back", {
+                    fields: { money_back: "Refund it, or keep it as the customer's advance" },
+                });
+
+            // Keep as advance: cash doesn't move -- given back and received again as advance, on the account the
+            // sale's last payment landed in.
+            let advanceAccount: string | null = null;
+            if (how === "ADVANCE") {
+                if (!sale.customer_id)
+                    throw AppError.badRequest("A sale with no customer can only be refunded");
+                const last = await tx.payment.findFirst({
+                    where: { ref_type: "SALE", ref_id: sale_id, direction: "INCOMING" },
+                    orderBy: [{ payment_date: "desc" }, { created_at: "desc" }],
+                    select: { to_instrument_id: true },
+                });
+                advanceAccount = last?.to_instrument_id ?? null;
+                if (!advanceAccount)
+                    throw AppError.badRequest(
+                        "Choose Refund and the account the money goes back from",
+                    );
+            }
+
+            // Stock and cost back, line by line.
+            const items = [];
+            for (const [i, p] of planned.entries()) {
+                const { line, qty, left, bottles } = p;
+                let cost_back = zero;
+                if (sale.kind === "STOCK") {
+                    const out = await tx.stockLedger.findFirst({
+                        where: {
+                            ref_type: "SALE",
+                            ref_id: sale_id,
+                            item_id: line.item_id,
+                            direction: "OUT",
+                        },
+                    });
+                    await StockLedgerService.record(tx, {
+                        item_id: line.item_id,
+                        quantity: await toBase(tx, line.item_id, line.unit, qty),
+                        direction: "IN",
+                        reason: "SALE_RETURN",
+                        ref_type: "SALE",
+                        ref_id: sale_id,
+                        location_type: out?.location_type ?? "WAREHOUSE",
+                        location_id: out?.location_id ?? sale.warehouse_id!,
+                    });
+                }
+                if (sale.kind === "CODED") {
+                    for (const unit_id of bottles) {
+                        const unit = await tx.stockUnit.findUniqueOrThrow({
+                            where: { id: unit_id },
+                            select: { purchase_item_id: true },
+                        });
+                        if (unit.purchase_item_id) await lockLot(tx, unit.purchase_item_id);
+                        // The latest: a bottle returned and sold again has two.
+                        const out = await tx.stockLedger.findFirst({
+                            where: {
+                                reason: "SALE",
+                                ref_type: "SALE",
+                                ref_id: unit_id,
+                                direction: "OUT",
+                            },
+                            orderBy: { occurred_at: "desc" },
+                        });
+                        if (out)
+                            await StockLedgerService.record(tx, {
+                                item_id: out.item_id,
+                                quantity: out.quantity,
+                                direction: "IN",
+                                reason: "SALE_RETURN",
+                                ref_type: "SALE",
+                                ref_id: unit_id,
+                                ...(out.location_type !== null && {
+                                    location_type: out.location_type,
+                                }),
+                                ...(out.location_id !== null && { location_id: out.location_id }),
+                            });
+                        await tx.stockUnit.update({
+                            where: { id: unit_id },
+                            data: {
+                                status: "BOUND",
+                                sale_item_id: null,
+                                sold_at: null,
+                                sold_by_id: null,
+                            },
+                        });
+                        cost_back = cost_back.plus(await bottleCost(tx, unit_id));
+                    }
+                } else if (line.cost_total !== null) {
+                    // Pro rata of what's left of the line's cost; the last of the line takes all of it.
+                    cost_back = qty.equals(left)
+                        ? line.cost_total
+                        : line.cost_total.times(qty).dividedBy(left).toDecimalPlaces(2);
+                }
+                // Never below zero, even if a lot's cost changed since the bottle was scanned.
+                if (line.cost_total !== null)
+                    cost_back = Prisma.Decimal.min(cost_back, line.cost_total);
+                await tx.saleItem.update({
+                    where: { id: line.id },
+                    data: {
+                        returned_quantity: { increment: qty },
+                        ...(line.cost_total !== null && { cost_total: { decrement: cost_back } }),
+                    },
+                });
+                items.push({
+                    sale_item_id: line.id,
+                    quantity: qty,
+                    credit: credits[i]!,
+                    cost_back,
+                    stock_unit_ids: bottles,
+                });
+            }
+
+            await tx.sale.update({
+                where: { id: sale_id },
+                data: { returned_total: { increment: credit } },
+            });
+
+            // Money back.
+            const note = `Sale return: ${input.reason}`;
+            if (how === "REFUND") {
+                await writePayment(tx, {
+                    ref_type: "SALE_REFUND",
+                    ref_id: sale_id,
+                    amount: excess.toNumber(),
+                    payment_date: input.return_date,
+                    from_instrument_id: (input.money_back as { instrument_id: string })
+                        .instrument_id,
+                    handled_by_id: actor_id,
+                    note,
+                });
+            }
+            if (how === "ADVANCE" && sale.customer_id && advanceAccount) {
+                await writePayment(tx, {
+                    ref_type: "SALE_REFUND",
+                    ref_id: sale_id,
+                    amount: excess.toNumber(),
+                    payment_date: input.return_date,
+                    from_instrument_id: advanceAccount,
+                    handled_by_id: actor_id,
+                    note,
+                });
+                const shared = {
+                    direction: "INCOMING" as const,
+                    amount: excess,
+                    payment_date: input.return_date,
+                    note: `Kept as advance from a sale return: ${input.reason}`,
+                };
+                await tx.customerPayment.create({
+                    data: {
+                        ...shared,
+                        customer_id: sale.customer_id,
+                        instrument_id: advanceAccount,
+                        recorded_by_id: actor_id,
+                        payments: {
+                            create: {
+                                ...shared,
+                                ref_type: "CUSTOMER_ADVANCE",
+                                ref_id: sale.customer_id,
+                                to_instrument_id: advanceAccount,
+                                handled_by_id: actor_id,
+                            },
+                        },
+                    },
+                });
+            }
+
+            const saleReturn = await tx.saleReturn.create({
+                data: {
+                    sale_id,
+                    return_date: input.return_date,
+                    reason: input.reason,
+                    credit,
+                    refund: how === "REFUND" ? excess : zero,
+                    to_advance: how === "ADVANCE" ? excess : zero,
+                    recorded_by_id: actor_id,
+                    items: { create: items },
+                },
+                include: { items: true },
+            });
+            await audit(tx, {
+                table: "SaleReturn",
+                record_id: saleReturn.id,
+                action: "CREATE",
+                actor_id,
+                note: `Sale return: ${input.reason}`,
+                after: JSON.parse(JSON.stringify(saleReturn)),
+            });
+            return saleReturn;
+        });
+    },
+};

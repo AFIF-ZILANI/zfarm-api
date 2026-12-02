@@ -20,7 +20,7 @@ type RefType = PaymentRefType;
 // An advance settles nothing yet, so it has no bill either.
 type BillRef = Exclude<
     RefType,
-    (typeof NO_BILL_REFS)[number] | "SUPPLIER_ADVANCE" | "CUSTOMER_ADVANCE"
+    (typeof NO_BILL_REFS)[number] | "SUPPLIER_ADVANCE" | "CUSTOMER_ADVANCE" | "SALE_REFUND"
 >;
 
 const REF_LABEL: Record<BillRef, string> = {
@@ -69,6 +69,8 @@ const DIRECTION = {
     // Received ahead; the farm giving it back is an OUTGOING row written by CustomerPaymentService.
     CUSTOMER_ADVANCE: "INCOMING",
     TAX_PAID: "OUTGOING",
+    // Money given back on a sale return (SaleReturnService); ref_id = the sale. It un-pays the sale.
+    SALE_REFUND: "OUTGOING",
 } as const satisfies Record<RefType, "INCOMING" | "OUTGOING">;
 
 const isNoBill = (t: RefType): t is (typeof NO_BILL_REFS)[number] =>
@@ -88,13 +90,14 @@ async function owedForRef(
 ): Promise<Prisma.Decimal> {
     const owed = await (async () => {
         switch (ref_type) {
-            case "SALE":
-                return (
-                    await tx.sale.findUnique({
-                        where: { id: ref_id },
-                        select: { due_amount: true },
-                    })
-                )?.due_amount;
+            case "SALE": {
+                // Returns take their credit off what the sale owes.
+                const sale = await tx.sale.findUnique({
+                    where: { id: ref_id },
+                    select: { due_amount: true, returned_total: true },
+                });
+                return sale?.due_amount.minus(sale.returned_total);
+            }
             case "BIRD_SALE":
                 return (
                     await tx.birdSale.findUnique({
@@ -154,14 +157,22 @@ async function outstandingWithin(
     ref_id: string,
 ): Promise<Prisma.Decimal> {
     // Only payments settling the bill: a loan's own receipt (INCOMING) shares its ref.
-    const [owed, paid] = await Promise.all([
+    const [owed, paid, refunded] = await Promise.all([
         owedForRef(tx, ref_type, ref_id),
         tx.payment.aggregate({
             where: { ref_type, ref_id, direction: DIRECTION[ref_type] },
             _sum: { amount: true },
         }),
+        // Money a sale return gave back is owed again (lib/sale-money.ts has the same formula).
+        ref_type === "SALE"
+            ? tx.payment.aggregate({
+                  where: { ref_type: "SALE_REFUND", ref_id },
+                  _sum: { amount: true },
+              })
+            : null,
     ]);
-    return owed.minus(paid._sum.amount ?? new Prisma.Decimal(0));
+    const zero = new Prisma.Decimal(0);
+    return owed.minus(paid._sum.amount ?? zero).plus(refunded?._sum.amount ?? zero);
 }
 
 // Payment is append-only, same as Purchase/Sale -- no update. due_amount on
@@ -238,7 +249,12 @@ export const PaymentService = {
     /** Live outstanding balance for one polymorphic ref -- the owed figure
      * minus every Payment recorded against it. */
     async outstandingForRef(ref_type: RefType, ref_id: string) {
-        if (isNoBill(ref_type) || ref_type === "SUPPLIER_ADVANCE" || ref_type === "CUSTOMER_ADVANCE")
+        if (
+            isNoBill(ref_type) ||
+            ref_type === "SUPPLIER_ADVANCE" ||
+            ref_type === "CUSTOMER_ADVANCE" ||
+            ref_type === "SALE_REFUND"
+        )
             throw AppError.badRequest("This kind of payment has no bill");
         return outstandingWithin(prisma, ref_type, ref_id);
     },
@@ -256,7 +272,12 @@ export const PaymentService = {
 
 /** A payment as written -- the API's create body, or a loan installment from LoanService. */
 export type PaymentWrite = Omit<CreatePaymentInput, "ref_type"> & {
-    ref_type: CreatePaymentInput["ref_type"] | "LOAN" | "SUPPLIER_OPENING" | "CUSTOMER_OPENING";
+    ref_type:
+        | CreatePaymentInput["ref_type"]
+        | "LOAN"
+        | "SUPPLIER_OPENING"
+        | "CUSTOMER_OPENING"
+        | "SALE_REFUND";
     supplier_payment_id?: string;
     customer_payment_id?: string;
     /** Set only by ProfitSplitService. */
@@ -325,7 +346,8 @@ export async function writePayment(tx: Prisma.TransactionClient, data: PaymentWr
         if (!inst.is_active)
             throw AppError.badRequest(`${inst.label} is inactive -- pick an active account`);
     }
-    if (!noBill) {
+    // A refund un-pays its sale: SaleReturnService caps it at what the return credited beyond the due.
+    if (!noBill && ref_type !== "SALE_REFUND") {
         const outstanding = await outstandingWithin(tx, ref_type, data.ref_id!);
         if (new Prisma.Decimal(data.amount).greaterThan(outstanding)) {
             const due = outstanding.isZero()
