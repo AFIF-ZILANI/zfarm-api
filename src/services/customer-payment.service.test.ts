@@ -166,9 +166,7 @@ describe("receive", () => {
         expect(await status(useAdvance(id, { ref_type: "SALE", ref_id: other, amount: 10 }))).toBe(
             400,
         );
-        expect(await status(useAdvance(id, { ref_type: "SALE", ref_id: c, amount: 10 }))).toBe(
-            400,
-        );
+        expect(await status(useAdvance(id, { ref_type: "SALE", ref_id: c, amount: 10 }))).toBe(400);
         expect(
             useAdvanceSchema.safeParse({ ref_type: "SALE", ref_id: null, amount: 1 }).success,
         ).toBe(false);
@@ -259,7 +257,12 @@ describe("refund", () => {
         const r = await refund(id, 100);
         expect(r!.direction).toBe("OUTGOING");
         expect(
-            r!.payments.map((p) => [p.ref_type, p.direction, p.from_instrument_id, Number(p.amount)]),
+            r!.payments.map((p) => [
+                p.ref_type,
+                p.direction,
+                p.from_instrument_id,
+                Number(p.amount),
+            ]),
         ).toEqual([["CUSTOMER_ADVANCE", "OUTGOING", account, 100]]);
         expect((await balance()) - before).toBe(-100);
         expect((await CustomerPaymentService.dues(id)).advance).toBe("200.00");
@@ -287,7 +290,10 @@ describe("remove", () => {
         const log = await prisma.auditLog.findFirstOrThrow({
             where: { table_name: "CustomerPayment", record_id: p!.id, action: "DELETE" },
         });
-        expect([log.action, log.note]).toEqual(["DELETE", expect.stringContaining("Entered twice")]);
+        expect([log.action, log.note]).toEqual([
+            "DELETE",
+            expect.stringContaining("Entered twice"),
+        ]);
     });
     test("refused while a refund of it stands; unknown is 404", async () => {
         const id = await customer();

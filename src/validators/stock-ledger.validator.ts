@@ -9,6 +9,8 @@ export const listStockLedgerQuerySchema = paginationQuerySchema.extend({
             "PURCHASE",
             "TRANSFER",
             "CONSUMPTION",
+            "SALE",
+            "SALE_RETURN",
             "WASTAGE",
             "EXPIRED",
             "ADJUSTMENT",

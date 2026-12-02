@@ -917,7 +917,9 @@ describe("SaleReturnService final-review fixes", () => {
         expect(await onHand()).toBe(before + 2);
         const after = await prisma.saleItem.findUniqueOrThrow({ where: { id: line.id } });
         expect(after.returned_quantity.toNumber()).toBe(2);
-        expect(await prisma.stockLedger.count({ where: { ref_id: s.id, reason: "SALE_RETURN" } })).toBe(1);
+        expect(
+            await prisma.stockLedger.count({ where: { ref_id: s.id, reason: "SALE_RETURN" } }),
+        ).toBe(1);
     });
 
     test("two sends of the same client_key at once save one return", async () => {
@@ -945,7 +947,9 @@ describe("SaleReturnService final-review fixes", () => {
         expect(
             createSaleReturnSchema.safeParse({ ...base, client_key: crypto.randomUUID() }).success,
         ).toBe(true);
-        expect(createSaleReturnSchema.safeParse({ ...base, client_key: "nope" }).success).toBe(false);
+        expect(createSaleReturnSchema.safeParse({ ...base, client_key: "nope" }).success).toBe(
+            false,
+        );
     });
 
     test("a QR line returned to zero ends at zero cost even if the lot's charges changed", async () => {
@@ -954,7 +958,10 @@ describe("SaleReturnService final-review fixes", () => {
         const line = await lineOf(s.id);
         for (const id of bottles) await SaleScanService.scan(s.id, id, actor);
         // The lot's charges fell after the scan: a bottle now costs less than was added to the line.
-        await prisma.saleItem.update({ where: { id: line.id }, data: { cost_total: { increment: 37 } } });
+        await prisma.saleItem.update({
+            where: { id: line.id },
+            data: { cost_total: { increment: 37 } },
+        });
         await ret(s.id, { lines: [{ sale_item_id: line.id, bottle_ids: bottles }] });
         const after = await prisma.saleItem.findUniqueOrThrow({ where: { id: line.id } });
         expect(after.cost_total!.toFixed(2)).toBe("0.00");
@@ -965,7 +972,10 @@ describe("SaleReturnService final-review fixes", () => {
         const s = await qr(3);
         const line = await lineOf(s.id);
         for (const id of bottles.slice(0, 2)) await SaleScanService.scan(s.id, id, actor);
-        await prisma.saleItem.update({ where: { id: line.id }, data: { cost_total: { increment: 11 } } });
+        await prisma.saleItem.update({
+            where: { id: line.id },
+            data: { cost_total: { increment: 11 } },
+        });
         await cancelIt(s.id);
         const after = await prisma.saleItem.findUniqueOrThrow({ where: { id: line.id } });
         expect(after.cost_total!.toFixed(2)).toBe("0.00");
@@ -977,7 +987,8 @@ describe("SaleReturnService final-review fixes", () => {
         const line = await lineOf(s.id);
         for (const id of bottles) await SaleScanService.scan(s.id, id, actor);
         const cost = await prisma.$transaction((tx) => bottleCost(tx, bottles[0]!));
-        const before = (await prisma.saleItem.findUniqueOrThrow({ where: { id: line.id } })).cost_total!;
+        const before = (await prisma.saleItem.findUniqueOrThrow({ where: { id: line.id } }))
+            .cost_total!;
         await ret(s.id, { lines: [{ sale_item_id: line.id, bottle_ids: [bottles[0]] }] });
         const after = await prisma.saleItem.findUniqueOrThrow({ where: { id: line.id } });
         expect(after.cost_total!.toFixed(2)).toBe(before.minus(cost).toFixed(2));
