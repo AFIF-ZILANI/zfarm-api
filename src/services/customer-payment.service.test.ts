@@ -20,6 +20,7 @@ import {
     makeSale,
 } from "@lib/customer-test-fixtures";
 import { cleanReturnedSales, makeReturnedSale } from "@lib/returned-sale-fixture";
+import { listPaymentsQuerySchema } from "@validators/payment.validator";
 
 // 2011: a year no other fixture uses.
 const at = (d: number, m = 11) => new Date(Date.UTC(2011, m - 1, d));
@@ -369,5 +370,24 @@ describe("finance", () => {
         });
         const top = (await FinanceService.owed(1000)).receivables.top.find((r) => r.id === id);
         expect(top?.due).toBe(300);
+    });
+});
+
+describe("the payment list names the customer of a customer payment", () => {
+    test("rows of one amount received carry its customer_payment_id and customer_id; others carry none", async () => {
+        const id = await customer();
+        await receive(id, 100, { split: [] });
+        const { payments } = await PaymentService.getAll(
+            listPaymentsQuerySchema.parse({ ref_type: "CUSTOMER_ADVANCE", ref_id: id }),
+        );
+        expect(payments).toHaveLength(1);
+        expect(payments[0]).toMatchObject({ customer_id: id });
+        expect(payments[0]!.customer_payment_id).toBeTruthy();
+
+        const plain = await PaymentService.getAll(
+            listPaymentsQuerySchema.parse({ ref_type: "SALE", limit: 5 }),
+        );
+        for (const p of plain.payments)
+            if (!p.customer_payment_id) expect(p.customer_id).toBeNull();
     });
 });

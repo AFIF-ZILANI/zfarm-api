@@ -205,14 +205,20 @@ export const PaymentService = {
                 ],
             }),
         };
-        const [payments, total] = await Promise.all([
+        const [rows, total] = await Promise.all([
             prisma.payment.findMany({
                 where,
                 orderBy: { payment_date: "desc" },
+                // The customer of a row that is part of one amount received, so the cash book can name them.
+                include: { customer_payment: { select: { customer_id: true } } },
                 ...toSkipTake(query),
             }),
             prisma.payment.count({ where }),
         ]);
+        const payments = rows.map(({ customer_payment, ...p }) => ({
+            ...p,
+            customer_id: customer_payment?.customer_id ?? null,
+        }));
         return { payments, meta: buildMeta(total, query) };
     },
 
