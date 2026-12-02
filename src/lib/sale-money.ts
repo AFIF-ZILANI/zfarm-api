@@ -5,13 +5,14 @@ type Money = Map<string, { paid: Prisma.Decimal; due: Prisma.Decimal }>;
 
 /**
  * What a sale or bird sale has really been paid and still owes. The row's own paid_amount / due_amount are
- * a create-time snapshot (see lib/paid-at-create.ts): the money paid, at create or later, lives in Payment
- * rows. So paid = every payment on the sale, due = the stored due minus those payments. Every reader goes
- * through here -- clients must never re-derive it.
+ * a create-time snapshot (see lib/paid-at-create.ts): new rows store paid_amount 0 and the money paid, at
+ * create or later, lives in Payment rows. Rows from before that may still carry a stored paid_amount. So
+ * paid = stored paid_amount + every payment on the sale, due = stored due_amount - every payment. Every
+ * reader goes through here -- clients must never re-derive it.
  */
 async function money(db: Db, ref_type: "SALE" | "BIRD_SALE", ids: string[]): Promise<Money> {
     const where = { id: { in: ids } };
-    const select = { id: true, due_amount: true } as const;
+    const select = { id: true, paid_amount: true, due_amount: true } as const;
     const [owed, payments] = await Promise.all([
         ref_type === "SALE"
             ? db.sale.findMany({ where, select })
@@ -25,8 +26,11 @@ async function money(db: Db, ref_type: "SALE" | "BIRD_SALE", ids: string[]): Pro
     const paidBy = new Map(payments.map((p) => [p.ref_id, p._sum.amount]));
     return new Map(
         owed.map((row) => {
-            const paid = paidBy.get(row.id) ?? new Prisma.Decimal(0);
-            return [row.id, { paid, due: row.due_amount.minus(paid) }];
+            const payments = paidBy.get(row.id) ?? new Prisma.Decimal(0);
+            return [
+                row.id,
+                { paid: row.paid_amount.plus(payments), due: row.due_amount.minus(payments) },
+            ];
         }),
     );
 }

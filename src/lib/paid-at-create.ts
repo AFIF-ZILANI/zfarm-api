@@ -24,9 +24,10 @@ export const NEVER_OWED_EXPENSE_CATEGORIES = [...PAYROLL_EXPENSE_CATEGORIES, LOA
  * rather than as a number on the record that no balance or cash position ever counts.
  *
  * The record itself is stored as "nothing paid yet" (paid_amount 0, due_amount = what is owed), and the
- * Payment row carries the cash. Every reader (the web's paid/due figures, the dashboard, the summaries)
- * already computes paid = stored paid + payments and due = stored due - payments, so they all agree.
- * That is why the stored paid_amount is 0 on new rows.
+ * Payment row carries the cash. Sale and bird sale rows come back from the API with the true `paid` / `due`
+ * already worked out (lib/sale-money.ts: paid = stored paid + payments, due = stored due - payments), and
+ * the dashboard and summaries use the same sums, so they all agree. That is why the stored paid_amount is
+ * 0 on new rows.
  */
 
 /** Fail early, before any write, when money was paid but no account was named. */
