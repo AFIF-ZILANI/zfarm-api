@@ -41,7 +41,13 @@ const call = async (method: string, path: string, body?: unknown) => {
     return {
         status: res.status,
         body: (await res.json().catch(() => ({ data: {} }))) as {
-            data: { id: string; advance: string; recorded_by_id: string };
+            data: {
+                id: string;
+                advance: string;
+                recorded_by_id: string;
+                closing: string;
+                lines: { kind: string }[];
+            };
         },
     };
 };
@@ -104,6 +110,13 @@ describe("/customers money", () => {
                 .status,
         ).toBe(400);
     });
+    test("the statement: lines and a closing balance; a bad date is a 400", async () => {
+        const st = (await call("GET", `/customers/${id}/statement?from=2011-01-02`)).body.data;
+        expect(st.lines.map((l) => l.kind)).toEqual(["PAYMENT", "ADVANCE_REFUND", "SALE"]);
+        expect(st.closing).toBe("-50.00");
+        expect((await call("GET", `/customers/${id}/statement?from=nope`)).status).toBe(400);
+        expect((await call("GET", `/customers/${crypto.randomUUID()}/statement`)).status).toBe(404);
+    });
     test("bad input is a 4xx, never a 500", async () => {
         for (const [m, p, b] of [
             ["POST", `/customers/${id}/payments`, {}],
@@ -163,6 +176,7 @@ describe("/customers money", () => {
         for (const [m, p] of [
             ["GET", "/customers/balances"],
             ["GET", "/customers/x/dues"],
+            ["GET", "/customers/x/statement"],
             ["POST", "/customers/x/payments"],
             ["POST", "/customers/x/refunds"],
             ["POST", "/customers/x/use-advance"],

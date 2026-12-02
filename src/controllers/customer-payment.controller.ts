@@ -4,6 +4,7 @@ import { withHandler } from "@lib/helper";
 import { sendSuccess } from "@lib/response";
 import { getValid } from "@lib/valid";
 import { CustomerPaymentService } from "@services/customer-payment.service";
+import { CustomerStatementService } from "@services/customer-statement.service";
 import type {
     OpeningInput,
     ReceiveInput,
@@ -11,10 +12,19 @@ import type {
     RemovePaymentInput,
     UseAdvanceInput,
 } from "@validators/customer-payment.validator";
+import type { StatementQuery } from "@validators/supplier-payment.validator";
 
 const id = (c: Context) => c.req.param("id") ?? "";
 
 export const CustomerPaymentController = {
+    async statement(c: Context) {
+        return withHandler(c, async () => {
+            const query = getValid<StatementQuery>(c, "query");
+            const data = await CustomerStatementService.statement(id(c), query);
+            return sendSuccess(c, data, "Customer statement fetched");
+        });
+    },
+
     async balances(c: Context) {
         return withHandler(c, async () =>
             sendSuccess(c, await CustomerPaymentService.balances(), "Customer balances fetched"),

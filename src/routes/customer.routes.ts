@@ -14,6 +14,7 @@ import {
     updateCustomerSchema,
     listCustomersQuerySchema,
 } from "@validators/customer.validator";
+import { statementQuerySchema } from "@validators/supplier-payment.validator";
 
 export const customerRoutes = new Hono();
 
@@ -40,6 +41,11 @@ customerRoutes.post("/:id/reactivate", CustomerController.reactivate);
 
 // Money with the customer -- admin only: no employee rule in lib/permissions.ts names /customers.
 customerRoutes.get("/:id/dues", CustomerPaymentController.dues);
+customerRoutes.get(
+    "/:id/statement",
+    zValidatorRfc7807("query", statementQuerySchema),
+    CustomerPaymentController.statement,
+);
 customerRoutes.post(
     "/:id/payments",
     zValidatorRfc7807("json", receiveInput),
