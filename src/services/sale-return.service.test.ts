@@ -13,6 +13,7 @@ import {
 import { SaleService } from "./sale.service";
 import { SaleScanService } from "./sale-scan.service";
 import { SaleReturnService } from "./sale-return.service";
+import { StockLedgerService } from "./stock-ledger.service";
 import { PaymentInstrumentService } from "./payment-instrument.service";
 import { PaymentService } from "./payment.service";
 import { CustomerPaymentService } from "./customer-payment.service";
@@ -633,11 +634,22 @@ describe("SaleReturnService", () => {
 
         const units = await prisma.stockUnit.findMany({ where: { id: { in: bottles } } });
         expect(units.every((u) => u.status === "BOUND" && u.sale_item_id === null)).toBe(true);
-        expect(
-            await prisma.stockLedger.count({
-                where: { ref_id: { in: bottles }, reason: "SALE_RETURN" },
-            }),
-        ).toBe(3);
+        const where = (reason: "SALE" | "SALE_RETURN") => ({ ref_id: { in: bottles }, reason });
+        const outs = await prisma.stockLedger.findMany({ where: where("SALE") });
+        const ins = await prisma.stockLedger.findMany({ where: where("SALE_RETURN") });
+        expect(ins).toHaveLength(3);
+        // Each bottle comes back to the place it left from, in the size it left at.
+        for (const i of ins) {
+            const o = outs.find((r) => r.ref_id === i.ref_id)!;
+            expect([i.direction, i.item_id, i.location_type, i.location_id]).toEqual([
+                "IN",
+                o.item_id,
+                o.location_type,
+                o.location_id,
+            ]);
+            expect(i.location_id).toBe(wh);
+            expect(i.quantity.toNumber()).toBe(o.quantity.toNumber());
+        }
         expect((await cash()) - before).toBe(-200);
         const m = await money(s.id);
         expect([m.paid.toFixed(2), m.due.toFixed(2)]).toEqual(["0.00", "0.00"]);
@@ -746,6 +758,9 @@ describe("SaleReturnService", () => {
         expect(
             await prisma.stockUnit.count({ where: { id: { in: bottles }, status: "SOLD" } }),
         ).toBe(0);
+        // No cost left on a line with nothing out.
+        const lines = await prisma.saleItem.findMany({ where: { sale_id: s.id } });
+        expect(lines.map((l) => l.cost_total!.toFixed(2))).toEqual(["0.00"]);
         // Every bottle that went out came back.
         const rows = await prisma.stockLedger.groupBy({
             by: ["reason"],
@@ -754,6 +769,69 @@ describe("SaleReturnService", () => {
         });
         const n = (reason: string) => rows.find((r) => r.reason === reason)?._count._all ?? 0;
         expect(n("SALE_RETURN")).toBe(n("SALE"));
+    });
+
+    test("a scan that commits while a cancel waits for the line lock: its bottle and cost are taken back", async () => {
+        const bottles = await freshLot(3);
+        const s = await qr(3);
+        const line = await lineOf(s.id);
+        await SaleScanService.scan(s.id, bottles[0]!, actor);
+
+        // Another transaction holds the line's scan lock, as a scan in flight does.
+        let release!: () => void;
+        const gate = new Promise<void>((r) => (release = r));
+        let held!: () => void;
+        const isHeld = new Promise<void>((r) => (held = r));
+        const holder = prisma.$transaction(
+            async (tx) => {
+                await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${line.id}, 0))`;
+                held();
+                await gate;
+            },
+            { timeout: 30000 },
+        );
+        await isHeld;
+        const cancelled = cancelIt(s.id);
+        const waiting = async () =>
+            (
+                await prisma.$queryRaw<
+                    { n: bigint }[]
+                >`SELECT count(*) AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`
+            )[0]!.n > 0n;
+        for (let i = 0; i < 100 && !(await waiting()); i++) await Bun.sleep(50);
+        expect(await waiting()).toBe(true);
+
+        // What the scan does, committed while the cancel is stuck behind the lock.
+        await prisma.$transaction(async (tx) => {
+            await StockLedgerService.record(tx, {
+                item_id: coded,
+                quantity: 100,
+                direction: "OUT",
+                reason: "SALE",
+                ref_type: "SALE",
+                ref_id: bottles[1]!,
+                location_type: "WAREHOUSE",
+                location_id: wh,
+            });
+            await tx.stockUnit.update({
+                where: { id: bottles[1]! },
+                data: { status: "SOLD", sale_item_id: line.id, sold_at: today, sold_by_id: actor },
+            });
+            await tx.saleItem.update({
+                where: { id: line.id },
+                data: { cost_total: { increment: await bottleCost(tx, bottles[1]!) } },
+            });
+        });
+        release();
+        await holder;
+        const r = await cancelled;
+
+        expect(r.items[0]!.stock_unit_ids.sort()).toEqual([bottles[0]!, bottles[1]!].sort());
+        const after = await prisma.saleItem.findUniqueOrThrow({ where: { id: line.id } });
+        expect(after.cost_total!.toFixed(2)).toBe("0.00");
+        expect(after.returned_quantity.toNumber()).toBe(3);
+        const units = await prisma.stockUnit.findMany({ where: { id: { in: bottles } } });
+        expect(units.every((u) => u.status === "BOUND" && u.sale_item_id === null)).toBe(true);
     });
 
     test("a line in other units can't bring back more than the sale took out", async () => {

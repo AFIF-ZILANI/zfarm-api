@@ -80,14 +80,22 @@ async function returnInTx(
     actor_id: string,
     cancel: boolean,
 ) {
+    // Only what can't change is read before the locks (who it belongs to, its kind, its line ids); the lines'
+    // costs and returned quantities are read after them, so a scan that committed while this waited is counted.
     const owner = await tx.sale.findUnique({
         where: { id: sale_id },
-        select: { customer_id: true },
+        select: { customer_id: true, kind: true, items: { select: { id: true } } },
     });
     if (!owner) throw AppError.notFound("Sale");
     // Customer lock before the sale's, like every customer-money write.
     if (owner.customer_id) await lockCustomer(tx, owner.customer_id);
     await lockBills(tx, [sale_id]);
+    // A QR line's scan lock: a scan can't take a slot this return is counting.
+    if (owner.kind === "CODED")
+        await lockBills(
+            tx,
+            cancel ? owner.items.map((l) => l.id) : input.lines!.map((l) => l.sale_item_id),
+        );
 
     const sale = await tx.sale.findUniqueOrThrow({
         where: { id: sale_id },
@@ -96,12 +104,6 @@ async function returnInTx(
     if (sale.status === "CANCELLED")
         throw AppError.conflict("This sale is cancelled -- nothing more can come back");
     if (sale.batch_id) await assertBatchOpen(tx, sale.batch_id);
-    // A QR line's scan lock: a scan can't take a slot this return is counting.
-    if (sale.kind === "CODED")
-        await lockBills(
-            tx,
-            cancel ? sale.items.map((l) => l.id) : input.lines!.map((l) => l.sale_item_id),
-        );
     const asked = input.lines ?? (await remainder(tx, sale.items, sale.kind));
 
     const byId = new Map(sale.items.map((l) => [l.id, l]));
