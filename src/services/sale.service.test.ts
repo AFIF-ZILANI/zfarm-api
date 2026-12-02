@@ -10,6 +10,7 @@ import {
 } from "@lib/test-fixtures";
 import { PaymentService } from "./payment.service";
 import { cleanReturnedSales, makeReturnedSale } from "@lib/returned-sale-fixture";
+import { cleanCustomers, makeCustomer } from "@lib/customer-test-fixtures";
 import { getItemLocationBalance } from "@lib/stock-balance";
 import { SaleScanService } from "./sale-scan.service";
 import { createLookupService } from "@lib/lookup-factory";
@@ -257,6 +258,7 @@ describe("SaleService", () => {
 
 describe("SaleService status filter and history", () => {
     let actor: string;
+    let customer: string;
     let account: string;
     let wh: string;
     const ids: string[] = [];
@@ -297,6 +299,7 @@ describe("SaleService status filter and history", () => {
     beforeAll(async () => {
         wh = await sharedWarehouseId();
         account = await sharedInstrumentId();
+        customer = await makeCustomer();
         actor = (
             await prisma.profiles.create({
                 data: {
@@ -310,6 +313,7 @@ describe("SaleService status filter and history", () => {
 
     afterAll(async () => {
         await cleanReturnedSales(ids);
+        await cleanCustomers({ customers: [customer], accounts: [], profiles: [] });
         await purgeAuditLog({ where: { changed_by_id: actor } });
         await prisma.profiles.delete({ where: { id: actor } });
     });
@@ -373,6 +377,8 @@ describe("SaleService status filter and history", () => {
             ["INCOMING", "900.00", label],
             ["OUTGOING", "180.00", label],
         ]);
+        // A refund is real money out: not flagged as an advance.
+        expect(d.payments.map((p) => p.kept_as_advance)).toEqual([false, false]);
         expect(d.returns).toHaveLength(1);
         expect(d.returns[0]).toMatchObject({
             reason: "Came back",
@@ -382,6 +388,23 @@ describe("SaleService status filter and history", () => {
             cancel: false,
             items: [{ sale_item_id: d.items[0]!.id, quantity: "1", credit: "180.00" }],
         });
+    });
+
+    test("a return kept as advance flags its give-back leg: cash didn't move", async () => {
+        const id = await makeReturnedSale({
+            actor,
+            account,
+            date: day,
+            customer_id: customer,
+            how: "ADVANCE",
+        });
+        ids.push(id);
+        const d = await SaleService.getById(id);
+        expect(d.returns[0]).toMatchObject({ refund: "0.00", to_advance: "180.00" });
+        expect(d.payments.map((p) => [p.direction, p.kept_as_advance])).toEqual([
+            ["INCOMING", false],
+            ["OUTGOING", true],
+        ]);
     });
 
     test("a cancel shows as the sale's last return, flagged", async () => {

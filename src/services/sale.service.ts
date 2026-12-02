@@ -277,10 +277,26 @@ export const SaleService = {
             }),
             prisma.saleReturn.findMany({
                 where: { sale_id: id },
-                include: { items: true },
+                include: { items: true, advance_payment: { select: { instrument_id: true } } },
                 orderBy: { created_at: "asc" },
             }),
         ]);
+        // A return kept as the customer's advance writes a SALE_REFUND for the amount, but the cash never left:
+        // it is given back and received again as advance. Find that leg (same day, same amount, same account) so
+        // the history can leave it out; the return line already says "kept as advance".
+        const keptLegs = new Set<string>();
+        for (const r of returns) {
+            if (!r.advance_payment) continue;
+            const leg = payments.find(
+                (p) =>
+                    p.ref_type === "SALE_REFUND" &&
+                    !keptLegs.has(p.id) &&
+                    p.payment_date.getTime() === r.return_date.getTime() &&
+                    p.amount.equals(r.to_advance) &&
+                    p.from_instrument_id === r.advance_payment!.instrument_id,
+            );
+            if (leg) keptLegs.add(leg.id);
+        }
         return {
             ...sale,
             ...moneyFields(paid, id),
@@ -297,6 +313,7 @@ export const SaleService = {
                     null,
                 transaction_ref: p.transaction_ref,
                 note: p.note,
+                kept_as_advance: keptLegs.has(p.id),
             })),
             returns: returns.map((r, i) => ({
                 id: r.id,

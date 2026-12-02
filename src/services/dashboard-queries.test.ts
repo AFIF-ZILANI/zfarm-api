@@ -109,6 +109,8 @@ describe("dashboard and summary queries", () => {
             data: {
                 sale_date: inMonth,
                 total: 123,
+                // Part of it came back: revenue is what's left after returns.
+                returned_total: 23,
                 paid_amount: 0,
                 due_amount: 123,
                 recorded_by_id: actorId,
@@ -132,20 +134,22 @@ describe("dashboard and summary queries", () => {
         const [s, b, e] = await Promise.all([
             prisma.sale.aggregate({
                 where: { sale_date: { gte: monthStart, lt: monthEnd } },
-                _sum: { total: true },
+                _sum: { total: true, returned_total: true },
             }),
             prisma.birdSale.aggregate({
                 where: { sale_date: { gte: monthStart, lt: monthEnd } },
                 _sum: { total_amount: true, discount_amount: true },
             }),
             prisma.expense.aggregate({
-                where: { date: { gte: monthStart, lt: monthEnd } },
+                // A purchase charge (STOCK) is already inside stock cost, so it isn't an expense here.
+                where: { date: { gte: monthStart, lt: monthEnd }, cost_type: { not: "STOCK" } },
                 _sum: { amount: true },
             }),
         ]);
-        // bird-sale revenue is net of the discount knocked off at the point of sale
+        // sale revenue is net of what returns credited; bird-sale revenue is net of the discount knocked off at the point of sale
         expect(row!.revenue).toBe(
             D(s._sum.total ?? 0)
+                .minus(s._sum.returned_total ?? 0)
                 .plus(b._sum.total_amount ?? 0)
                 .minus(b._sum.discount_amount ?? 0)
                 .toString(),
@@ -174,6 +178,8 @@ describe("dashboard and summary queries", () => {
             data: {
                 sale_date: longAgo,
                 total: 90,
+                // 20 of it came back, and 5 of what was paid went back with it.
+                returned_total: 20,
                 paid_amount: 0,
                 due_amount: 90,
                 recorded_by_id: actorId,
@@ -187,16 +193,32 @@ describe("dashboard and summary queries", () => {
             ref_id: sale.id,
             to_instrument_id: instrumentId,
         });
+        // Only a return writes this kind of payment, so it is set up directly.
+        await prisma.payment.create({
+            data: {
+                amount: 5,
+                payment_date: new Date(),
+                direction: "OUTGOING",
+                ref_type: "SALE_REFUND",
+                ref_id: sale.id,
+                from_instrument_id: instrumentId,
+            },
+        });
 
         const all = await SaleService.summary({} as never);
-        const dueSum = await prisma.sale.aggregate({ _sum: { due_amount: true } });
-        const paidSum = await prisma.payment.aggregate({
-            where: { ref_type: "SALE" },
-            _sum: { amount: true },
+        const sums = await prisma.sale.aggregate({
+            _sum: { due_amount: true, returned_total: true },
         });
+        const paid = (ref_type: string) =>
+            prisma.payment
+                .aggregate({ where: { ref_type: ref_type as never }, _sum: { amount: true } })
+                .then((a) => a._sum.amount ?? 0);
+        // due = what was owed, less what returns credited, less money received, plus money given back
         expect(all.total_due).toBe(
-            D(dueSum._sum.due_amount ?? 0)
-                .minus(paidSum._sum.amount ?? 0)
+            D(sums._sum.due_amount ?? 0)
+                .minus(sums._sum.returned_total ?? 0)
+                .minus(await paid("SALE"))
+                .plus(await paid("SALE_REFUND"))
                 .toString(),
         );
 
