@@ -41,6 +41,8 @@ export const createSaleReturnSchema = z.object({
             message: "A line is named twice",
         }),
     money_back: moneyBack,
+    // One per attempt from the web form, so a resend (double click, two tabs) returns the first save.
+    client_key: z.string().uuid().optional(),
 });
 
 /** Cancelling takes back every line's remainder, so there are no lines to pick. */

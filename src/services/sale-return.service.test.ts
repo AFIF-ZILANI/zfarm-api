@@ -902,3 +902,103 @@ describe("SaleReturnService", () => {
         ).toBe(0);
     });
 });
+
+describe("SaleReturnService final-review fixes", () => {
+    test("the same client_key twice saves one return and puts the stock back once", async () => {
+        const s = await bags([[5, 10]]);
+        const line = await lineOf(s.id);
+        const key = crypto.randomUUID();
+        const before = await onHand();
+        const body = { client_key: key, lines: [{ sale_item_id: line.id, quantity: 2 }] };
+        const a = await ret(s.id, body);
+        const b = await ret(s.id, body);
+        expect(b.id).toBe(a.id);
+        expect(await prisma.saleReturn.count({ where: { client_key: key } })).toBe(1);
+        expect(await onHand()).toBe(before + 2);
+        const after = await prisma.saleItem.findUniqueOrThrow({ where: { id: line.id } });
+        expect(after.returned_quantity.toNumber()).toBe(2);
+        expect(await prisma.stockLedger.count({ where: { ref_id: s.id, reason: "SALE_RETURN" } })).toBe(1);
+    });
+
+    test("two sends of the same client_key at once save one return", async () => {
+        const s = await bags([[5, 10]]);
+        const line = await lineOf(s.id);
+        const key = crypto.randomUUID();
+        const before = await onHand();
+        const body = { client_key: key, lines: [{ sale_item_id: line.id, quantity: 1 }] };
+        const [a, b] = await Promise.all([ret(s.id, body), ret(s.id, body)]);
+        expect(a.id).toBe(b.id);
+        expect(await prisma.saleReturn.count({ where: { client_key: key } })).toBe(1);
+        expect(await onHand()).toBe(before + 1);
+        const after = await prisma.saleItem.findUniqueOrThrow({ where: { id: line.id } });
+        expect(after.returned_quantity.toNumber()).toBe(1);
+    });
+
+    test("no client_key still returns every time; a client_key must be a uuid", async () => {
+        const s = await bags([[5, 10]]);
+        const line = await lineOf(s.id);
+        const one = { lines: [{ sale_item_id: line.id, quantity: 1 }] };
+        const a = await ret(s.id, one);
+        const b = await ret(s.id, one);
+        expect(b.id).not.toBe(a.id);
+        const base = { return_date: today, reason: "x", lines: one.lines };
+        expect(
+            createSaleReturnSchema.safeParse({ ...base, client_key: crypto.randomUUID() }).success,
+        ).toBe(true);
+        expect(createSaleReturnSchema.safeParse({ ...base, client_key: "nope" }).success).toBe(false);
+    });
+
+    test("a QR line returned to zero ends at zero cost even if the lot's charges changed", async () => {
+        const bottles = await freshLot(2);
+        const s = await qr(2);
+        const line = await lineOf(s.id);
+        for (const id of bottles) await SaleScanService.scan(s.id, id, actor);
+        // The lot's charges fell after the scan: a bottle now costs less than was added to the line.
+        await prisma.saleItem.update({ where: { id: line.id }, data: { cost_total: { increment: 37 } } });
+        await ret(s.id, { lines: [{ sale_item_id: line.id, bottle_ids: bottles }] });
+        const after = await prisma.saleItem.findUniqueOrThrow({ where: { id: line.id } });
+        expect(after.cost_total!.toFixed(2)).toBe("0.00");
+    });
+
+    test("a QR cancel ends the line at zero cost too", async () => {
+        const bottles = await freshLot(3);
+        const s = await qr(3);
+        const line = await lineOf(s.id);
+        for (const id of bottles.slice(0, 2)) await SaleScanService.scan(s.id, id, actor);
+        await prisma.saleItem.update({ where: { id: line.id }, data: { cost_total: { increment: 11 } } });
+        await cancelIt(s.id);
+        const after = await prisma.saleItem.findUniqueOrThrow({ where: { id: line.id } });
+        expect(after.cost_total!.toFixed(2)).toBe("0.00");
+    });
+
+    test("a part return of a QR line still takes only the bottles' cost", async () => {
+        const bottles = await freshLot(2);
+        const s = await qr(2);
+        const line = await lineOf(s.id);
+        for (const id of bottles) await SaleScanService.scan(s.id, id, actor);
+        const cost = await prisma.$transaction((tx) => bottleCost(tx, bottles[0]!));
+        const before = (await prisma.saleItem.findUniqueOrThrow({ where: { id: line.id } })).cost_total!;
+        await ret(s.id, { lines: [{ sale_item_id: line.id, bottle_ids: [bottles[0]] }] });
+        const after = await prisma.saleItem.findUniqueOrThrow({ where: { id: line.id } });
+        expect(after.cost_total!.toFixed(2)).toBe(before.minus(cost).toFixed(2));
+    });
+
+    test("a return or a cancel can't be dated after the farm's today", async () => {
+        const s = await bags([[2, 50]]);
+        const line = await lineOf(s.id);
+        const tomorrow = new Date(today.getTime() + 2 * 86_400_000);
+        const want = "400 A return can't be dated in the future";
+        expect(
+            await refusal(
+                ret(s.id, {
+                    return_date: tomorrow,
+                    lines: [{ sale_item_id: line.id, quantity: 1 }],
+                }),
+            ),
+        ).toBe(want);
+        expect(await refusal(cancelIt(s.id, { return_date: tomorrow }))).toBe(want);
+        expect(await prisma.saleReturn.count({ where: { sale_id: s.id } })).toBe(0);
+        const ok = await ret(s.id, { lines: [{ sale_item_id: line.id, quantity: 1 }] });
+        expect(ok.credit.toFixed(2)).toBe("50.00");
+    });
+});
