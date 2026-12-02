@@ -14,6 +14,7 @@ import { SharedCostService, type SharedMonth } from "@services/shared-cost.servi
  *
  *   revenue (bird sales, net of discount)
  *   − chicks − feed − medicine & vaccines − bedding & supplements − direct expenses − depreciation
+ *   − cost of the stock sold on its other sales (litter is free; bought stock, at what it cost)
  *   = contribution          (what the batch earned before farm-wide costs; the old `profit` field)
  *   − share of farm-wide costs (bird-days, see SharedCostService)
  *   = net profit
@@ -58,6 +59,7 @@ async function statementFor(batchId: string, shared: SharedMonth[]) {
         categories,
         expenseLabels,
         otherSales,
+        otherSalesCost,
     ] = await Promise.all([
         prisma.birdSale.findMany({
             where: { batch_id: batchId },
@@ -123,6 +125,11 @@ async function statementFor(batchId: string, shared: SharedMonth[]) {
         prisma.expenseCategoryLookup.findMany({ select: { code: true, label: true } }),
         // Litter and other non-bird sales booked to this batch (often after the flock has gone).
         prisma.sale.aggregate({ where: { batch_id: batchId }, _sum: { total: true } }),
+        // What that stock cost. SUM skips null, so a line of unknown cost adds nothing rather than a false zero.
+        prisma.saleItem.aggregate({
+            where: { sale: { batch_id: batchId } },
+            _sum: { cost_total: true },
+        }),
     ]);
     const catLabel = new Map(categories.map((c) => [c.code, c.label]));
     const expLabel = new Map(expenseLabels.map((c) => [c.code, c.label]));
@@ -190,7 +197,8 @@ async function statementFor(batchId: string, shared: SharedMonth[]) {
     const birdRevenue = gross.minus(discounts);
     const other = D(otherSales._sum.total);
     const revenue = birdRevenue.plus(other);
-    const contribution = revenue.minus(costs);
+    const soldCost = D(otherSalesCost._sum.cost_total);
+    const contribution = revenue.minus(costs).minus(soldCost);
     const net = contribution.minus(sharedTotal);
     const due = sales.reduce((s, x) => s.plus(x.due_amount), D(0)).minus(D(paid._sum.amount));
 
@@ -247,6 +255,8 @@ async function statementFor(batchId: string, shared: SharedMonth[]) {
         },
         cost_lines: costLines,
         costs: n(costs),
+        /** Purchase cost of the stock sold on other sales; already taken off `contribution` and `net_profit`. */
+        other_sales_cost: n(soldCost),
         contribution: n(contribution),
         shared_costs: {
             total: n(sharedTotal),

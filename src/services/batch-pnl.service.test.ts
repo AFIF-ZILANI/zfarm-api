@@ -156,4 +156,68 @@ describe("bird-days, shared costs and the batch statement", () => {
         expect(st.per_unit.avg_price_per_kg).toBe(200);
         expect(st.money).toEqual({ received: 0, due: 12000 });
     });
+
+    test("other sales: the cost of the stock sold comes off profit; an unknown cost and a free litter line don't", async () => {
+        const batch = await prisma.batches.create({
+            data: {
+                batch_code: `PNL-C-${crypto.randomUUID()}`,
+                breed: "CLASSIC",
+                status: "SOLD",
+                starting_date: new Date(Date.UTC(2008, 0, 1)),
+                actual_end_date: new Date(Date.UTC(2008, 0, 31)),
+                expected_selling_date: new Date(Date.UTC(2008, 0, 31)),
+                initial_chick_count: 10,
+            },
+        });
+        const item = await prisma.item.create({
+            data: {
+                name: `PnL Sold ${crypto.randomUUID()}`,
+                normalized_key: `pnl sold ${crypto.randomUUID()}`,
+                category: "OTHER",
+                unit: "BAG",
+            },
+        });
+        const sold = (total: number, lines: { price: number; cost: number | null }[]) =>
+            prisma.sale.create({
+                data: {
+                    batch_id: batch.id,
+                    sale_date: new Date(Date.UTC(2008, 0, 20)),
+                    total,
+                    paid_amount: 0,
+                    due_amount: total,
+                    recorded_by_id: ids.profile,
+                    items: {
+                        create: lines.map((l) => ({
+                            item_id: item.id,
+                            quantity: 1,
+                            unit: "BAG",
+                            unit_price: l.price,
+                            total_price: l.price,
+                            cost_total: l.cost,
+                        })),
+                    },
+                },
+            });
+        const sales = [
+            // 60 that cost 30 plus 40 of unknown cost; a litter sale of 20 at no cost.
+            await sold(100, [
+                { price: 60, cost: 30 },
+                { price: 40, cost: null },
+            ]),
+            await sold(20, [{ price: 20, cost: 0 }]),
+        ];
+        try {
+            const st = await BatchPnlService.statement(batch.id);
+            expect(st.revenue.other_sales).toBe(120);
+            expect(st.other_sales_cost).toBe(30);
+            expect(st.contribution).toBe(90);
+            expect(st.net_profit).toBe(90);
+        } finally {
+            await prisma.saleItem.deleteMany({ where: { sale_id: { in: sales.map((x) => x.id) } } });
+            await prisma.sale.deleteMany({ where: { id: { in: sales.map((x) => x.id) } } });
+            await prisma.item.delete({ where: { id: item.id } });
+            await prisma.weightRecords.deleteMany({ where: { batch_id: batch.id } });
+            await prisma.batches.delete({ where: { id: batch.id } });
+        }
+    });
 });

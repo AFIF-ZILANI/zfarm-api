@@ -166,7 +166,9 @@ export const SaleService = {
         // Unfiltered (the common Sales-page load): every SALE payment belongs to some sale, so
         // there is no need to ship every sale id into an IN list.
         const unfiltered = Object.keys(where).length === 0;
-        const [aggregate, ids] = await Promise.all([
+        // A sale is costed only when none of its lines has an unknown (null) cost.
+        const costed = { AND: [where, { items: { none: { cost_total: null } } }] };
+        const [aggregate, ids, known, costedSales, costedCost, unknown] = await Promise.all([
             prisma.sale.aggregate({
                 where,
                 _count: { _all: true },
@@ -175,6 +177,11 @@ export const SaleService = {
             // ponytail: for a filtered summary the id list feeds the payment aggregate so it nets
             // off only its own sales. Swap for a raw JOIN if a filter ever matches thousands.
             unfiltered ? [] : prisma.sale.findMany({ where, select: { id: true } }),
+            // SUM skips null lines, so cost_known is only what is actually known.
+            prisma.saleItem.aggregate({ where: { sale: where }, _sum: { cost_total: true } }),
+            prisma.sale.aggregate({ where: costed, _sum: { total: true } }),
+            prisma.saleItem.aggregate({ where: { sale: costed }, _sum: { cost_total: true } }),
+            prisma.sale.count({ where: { AND: [where, { items: { some: { cost_total: null } } }] } }),
         ]);
         const paid = await prisma.payment.aggregate({
             where: {
@@ -190,6 +197,12 @@ export const SaleService = {
             count: aggregate._count._all,
             total_revenue: (aggregate._sum.total ?? new Prisma.Decimal(0)).toString(),
             total_due: due.toString(),
+            cost_known: (known._sum.cost_total ?? new Prisma.Decimal(0)).toFixed(2),
+            // Revenue (net of discounts) less cost, over the fully costed sales only.
+            gross_profit: (costedSales._sum.total ?? new Prisma.Decimal(0))
+                .minus(costedCost._sum.cost_total ?? 0)
+                .toFixed(2),
+            cost_unknown_count: unknown,
         };
     },
 

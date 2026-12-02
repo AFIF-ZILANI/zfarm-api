@@ -11,7 +11,8 @@ import { NEVER_OWED_EXPENSE_CATEGORIES } from "@lib/paid-at-create";
  *   revenue = sales + bird sales, net of discounts
  *   costs   = chicks bought onto a batch + stock consumed (avg purchase cost; equipment excluded, it reaches
  *             a batch through depreciation) + every expense (salaries included) + depreciation + stock
- *             written off (wastage / expired / disposed)
+ *             written off (wastage / expired / disposed) + the purchase cost of stock sold on regular sales
+ *             (SaleItem.cost_total; a line with no known cost adds nothing)
  * Cash, receivables and payables are balances "as of" an instant, so two periods can be compared.
  *
  * ponytail: every figure is a handful of aggregate queries per period, and the monthly series repeats them
@@ -22,7 +23,7 @@ const D = (v: Prisma.Decimal | number | string | null | undefined) => new Prisma
 const n = (d: Prisma.Decimal) => Number(d.toFixed(2));
 
 export type CostLine = {
-    kind: "CHICKS" | "STOCK" | "EXPENSE" | "DEPRECIATION" | "STOCK_LOSS";
+    kind: "CHICKS" | "STOCK" | "EXPENSE" | "DEPRECIATION" | "STOCK_LOSS" | "STOCK_SOLD";
     code: string;
     label: string;
     amount: number;
@@ -61,7 +62,7 @@ async function costsIn(
     { from, to }: Range,
     labels: Awaited<ReturnType<typeof categoryLabels>>,
 ): Promise<CostLine[]> {
-    const [chicks, consumed, expenses, depreciation, losses] = await Promise.all([
+    const [chicks, consumed, expenses, depreciation, losses, soldCost] = await Promise.all([
         prisma.purchaseItem.findMany({
             where: { batch_id: { not: null }, purchase: { purchase_date: { gte: from, lt: to } } },
             select: { purchase_id: true, total_price: true, item: { select: { category: true } } },
@@ -89,6 +90,11 @@ async function costsIn(
                 reason: { in: ["WASTAGE", "EXPIRED"] },
             },
             select: { item_id: true, quantity: true },
+        }),
+        // SUM skips null, so a line whose cost is unknown adds nothing rather than a false zero.
+        prisma.saleItem.aggregate({
+            where: { sale: { sale_date: { gte: from, lt: to } } },
+            _sum: { cost_total: true },
         }),
     ]);
     const avg = await getItemAvgCosts([
@@ -133,6 +139,7 @@ async function costsIn(
         D(0),
     );
     add("STOCK_LOSS", "STOCK_LOSS", "Stock written off", lost);
+    add("STOCK_SOLD", "STOCK_SOLD", "Cost of stock sold", D(soldCost._sum.cost_total));
     return [...lines.values()].sort((a, b) => b.amount - a.amount);
 }
 

@@ -844,10 +844,14 @@ describe("SaleService cost", () => {
                 },
             })
             .then((i) => i.id);
-    const sell = async (kind: "STOCK" | "FARM_MADE", items: Record<string, unknown>[]) => {
+    const sell = async (
+        kind: "STOCK" | "FARM_MADE",
+        items: Record<string, unknown>[],
+        sale_date = new Date(),
+    ) => {
         const sale = await SaleService.create({
             kind,
-            sale_date: new Date(),
+            sale_date,
             ...(kind === "STOCK" && { warehouse_id: wh }),
             paid_amount: 0,
             recorded_by_id: actor,
@@ -946,5 +950,39 @@ describe("SaleService cost", () => {
             { item_id: litter, quantity: 500, unit: "KG", unit_price: 2 },
         ]);
         expect(costs(lines)).toEqual(["0.00"]);
+    });
+
+    test("summary: gross profit covers only sales whose every line has a cost; the rest are counted as unknown", async () => {
+        const day = new Date(Date.UTC(2008, 4, 1));
+        const range = { date_from: day, date_to: new Date(Date.UTC(2008, 4, 2)) };
+        // 300 that cost 220; 50 of unknown cost; 200 with one costed line (110) and one unknown; 1000 of litter (free).
+        await sell("STOCK", [{ item_id: bought, quantity: 2, unit: "BAG", unit_price: 150 }], day);
+        await sell("STOCK", [{ item_id: neverBought, quantity: 1, unit: "BAG", unit_price: 50 }], day);
+        await sell(
+            "STOCK",
+            [
+                { item_id: bought, quantity: 1, unit: "BAG", unit_price: 150 },
+                { item_id: neverBought, quantity: 1, unit: "BAG", unit_price: 50 },
+            ],
+            day,
+        );
+        await sell("FARM_MADE", [{ item_id: litter, quantity: 500, unit: "KG", unit_price: 2 }], day);
+
+        const s = await SaleService.summary(range);
+        expect(s.count).toBe(4);
+        expect(s.total_revenue).toBe("1550");
+        // every known cost: 220 + 110 + 0
+        expect(s.cost_known).toBe("330.00");
+        // (300 - 220) + (1000 - 0); the 50 and 200 sales have an unknown part, so they're left out
+        expect(s.gross_profit).toBe("1080.00");
+        expect(s.cost_unknown_count).toBe(2);
+    });
+
+    test("summary: nothing sold in the range reads as zero", async () => {
+        const s = await SaleService.summary({
+            date_from: new Date(Date.UTC(2007, 0, 1)),
+            date_to: new Date(Date.UTC(2007, 0, 2)),
+        });
+        expect([s.cost_known, s.gross_profit, s.cost_unknown_count]).toEqual(["0.00", "0.00", 0]);
     });
 });
