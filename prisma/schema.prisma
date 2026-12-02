@@ -1635,6 +1635,10 @@ model SaleReturn {
   recorded_by    Profiles         @relation(fields: [recorded_by_id], references: [id])
   created_at     DateTime         @default(now())
   items          SaleReturnItem[]
+  // "Keep as advance": the CustomerPayment holding the advance. While this points at it, it can't be removed --
+  // that would leave the SALE_REFUND outflow without its matching inflow.
+  advance_payment_id String?          @unique
+  advance_payment    CustomerPayment? @relation(fields: [advance_payment_id], references: [id], onDelete: Restrict)
 
   @@index([sale_id])
 }
@@ -1908,7 +1912,8 @@ model CustomerPayment {
   // See Sale.client_key.
   client_key      String?           @unique
 
-  payments Payment[]
+  payments   Payment[]
+  saleReturn SaleReturn?
 
   @@index([customer_id, payment_date])
 }

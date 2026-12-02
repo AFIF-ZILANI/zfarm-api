@@ -10,6 +10,8 @@ import { SaleScanService } from "./sale-scan.service";
 import { SaleReturnService } from "./sale-return.service";
 import { PaymentInstrumentService } from "./payment-instrument.service";
 import { PaymentService } from "./payment.service";
+import { CustomerPaymentService } from "./customer-payment.service";
+import { receiveInput } from "@validators/customer-payment.validator";
 import { createSaleReturnSchema } from "@validators/sale-return.validator";
 import { createPaymentSchema } from "@validators/payment.validator";
 
@@ -24,6 +26,7 @@ let purchaseId: string;
 let lot: string[]; // five sealed bottles of `coded`
 const saleIds: string[] = [];
 const batchIds: string[] = [];
+const extraCustomers: string[] = [];
 
 const today = new Date();
 const sell = async (over: Record<string, unknown>) => {
@@ -147,7 +150,11 @@ afterAll(async () => {
     await prisma.purchase.delete({ where: { id: purchaseId } });
     await prisma.stockLedger.deleteMany({ where: { item_id: { in: [bag, coded, farm] } } });
     await prisma.item.deleteMany({ where: { id: { in: [bag, coded, farm] } } });
-    await cleanCustomers({ customers: [customer], accounts: [account], profiles: [actor] });
+    await cleanCustomers({
+        customers: [customer, ...extraCustomers],
+        accounts: [account],
+        profiles: [actor],
+    });
 });
 
 describe("SaleReturnService", () => {
@@ -365,6 +372,45 @@ describe("SaleReturnService", () => {
         expect(await prisma.stockLedger.count({ where: { item_id: farm } })).toBe(0);
         const m = await money(legacy.id);
         expect([m.paid.toFixed(2), m.due.toFixed(2)]).toEqual(["0.00", "0.00"]);
+    });
+
+    test("customer payments a return depends on can't be removed", async () => {
+        const id = await makeCustomer();
+        extraCustomers.push(id);
+        const s = await bags([[5, 100]], { customer_id: id });
+        const line = await lineOf(s.id);
+        const received = await CustomerPaymentService.receive(id, {
+            ...receiveInput.parse({ amount: 500, payment_date: today, instrument_id: account }),
+            recorded_by_id: actor,
+        });
+        const removeIt = (payment_id: string) =>
+            refusal(CustomerPaymentService.remove(id, payment_id, "Entered twice", actor));
+
+        // Kept as advance: the advance's CustomerPayment is tied to the return.
+        const r = await ret(s.id, {
+            lines: [{ sale_item_id: line.id, quantity: 1 }],
+            money_back: { how: "ADVANCE" },
+        });
+        expect(r.advance_payment_id).not.toBeNull();
+        expect(await removeIt(r.advance_payment_id!)).toBe(
+            "409 This advance came from a return; give it back with Refund instead",
+        );
+
+        // Refunded: taking the receipt out would leave the sale paid less than nothing.
+        await ret(s.id, {
+            lines: [{ sale_item_id: line.id, quantity: 1 }],
+            money_back: { how: "REFUND", instrument_id: account },
+        });
+        const before = await money(s.id);
+        expect(await removeIt(received!.id)).toBe(
+            "409 Some of this money was already given back on a sale return, so this payment can't be removed",
+        );
+        expect(await prisma.customerPayment.count({ where: { id: received!.id } })).toBe(1);
+        const after = await money(s.id);
+        expect([after.paid.toFixed(2), after.due.toFixed(2)]).toEqual([
+            before.paid.toFixed(2),
+            before.due.toFixed(2),
+        ]);
     });
 
     test("two returns at once can't both take the last of a line", async () => {

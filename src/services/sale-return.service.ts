@@ -264,6 +264,7 @@ export const SaleReturnService = {
                     note,
                 });
             }
+            let advance_payment_id: string | null = null;
             if (how === "ADVANCE" && sale.customer_id && advanceAccount) {
                 await writePayment(tx, {
                     ref_type: "SALE_REFUND",
@@ -280,7 +281,7 @@ export const SaleReturnService = {
                     payment_date: input.return_date,
                     note: `Kept as advance from a sale return: ${input.reason}`,
                 };
-                await tx.customerPayment.create({
+                const group = await tx.customerPayment.create({
                     data: {
                         ...shared,
                         customer_id: sale.customer_id,
@@ -297,6 +298,7 @@ export const SaleReturnService = {
                         },
                     },
                 });
+                advance_payment_id = group.id;
             }
 
             const saleReturn = await tx.saleReturn.create({
@@ -308,6 +310,7 @@ export const SaleReturnService = {
                     refund: how === "REFUND" ? excess : zero,
                     to_advance: how === "ADVANCE" ? excess : zero,
                     recorded_by_id: actor_id,
+                    advance_payment_id,
                     items: { create: items },
                 },
                 include: { items: true },

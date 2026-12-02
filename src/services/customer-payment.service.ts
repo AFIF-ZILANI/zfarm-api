@@ -413,12 +413,28 @@ export const CustomerPaymentService = {
                 include: { payments: true },
             });
             if (!group) throw AppError.notFound("Customer payment");
+            if (await tx.saleReturn.findUnique({ where: { advance_payment_id: payment_id } }))
+                throw AppError.conflict(
+                    "This advance came from a return; give it back with Refund instead",
+                );
             await lockBills(
                 tx,
                 group.payments
                     .filter((p) => p.ref_type === "SALE" || p.ref_type === "BIRD_SALE")
                     .map((p) => p.ref_id),
             );
+            // A sale return may already have given some of this back (SALE_REFUND): taking the receipt out would
+            // leave that sale paid less than nothing.
+            const fromSale = new Map<string, Prisma.Decimal>();
+            for (const p of group.payments)
+                if (p.ref_type === "SALE")
+                    fromSale.set(p.ref_id, (fromSale.get(p.ref_id) ?? D(0)).plus(p.amount));
+            const paid = await saleMoney(tx, [...fromSale.keys()]);
+            for (const [sale_id, amount] of fromSale)
+                if (paid.get(sale_id)!.paid.minus(amount).isNegative())
+                    throw AppError.conflict(
+                        "Some of this money was already given back on a sale return, so this payment can't be removed",
+                    );
             const advance = group.payments
                 .filter((p) => p.ref_type === "CUSTOMER_ADVANCE" && p.direction === "INCOMING")
                 .reduce((s, p) => s.plus(p.amount), D(0));
