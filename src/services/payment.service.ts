@@ -175,6 +175,14 @@ async function outstandingWithin(
     return owed.minus(paid._sum.amount ?? zero).plus(refunded?._sum.amount ?? zero);
 }
 
+/** The payments that settle a bill, for a where clause. Only what settles it: the money a loan brought in shares
+ * its ref. A sale's also include what its returns gave back (SALE_REFUND), to be taken off -- the same net as
+ * lib/sale-money.ts. */
+const settling = (ref_type: RefType) =>
+    ref_type === "SALE"
+        ? { ref_type: { in: ["SALE", "SALE_REFUND"] as RefType[] } }
+        : { ref_type, direction: DIRECTION[ref_type] };
+
 // Payment is append-only, same as Purchase/Sale -- no update. due_amount on
 // the referenced Purchase/Sale/BirdSale is a create-time snapshot and stays
 // that way (those tables are append-only too); outstanding balance is
@@ -235,14 +243,24 @@ export const PaymentService = {
      * the source without silently dropping older payments. */
     async paidByRef(ref_type: RefType) {
         const grouped = await prisma.payment.groupBy({
-            by: ["ref_id"],
-            // Only what settles the bill: the money a loan brought in shares its ref.
-            where: { ref_type, direction: DIRECTION[ref_type] },
+            by: ["ref_id", "ref_type"],
+            where: settling(ref_type),
             _sum: { amount: true },
         });
-        return grouped.map((row) => ({
-            ref_id: row.ref_id,
-            total_paid: (row._sum.amount ?? new Prisma.Decimal(0)).toString(),
+        const zero = new Prisma.Decimal(0);
+        const net = new Map<string, Prisma.Decimal>();
+        for (const row of grouped)
+            net.set(
+                row.ref_id,
+                (net.get(row.ref_id) ?? zero).plus(
+                    row.ref_type === "SALE_REFUND"
+                        ? (row._sum.amount ?? zero).negated()
+                        : (row._sum.amount ?? zero),
+                ),
+            );
+        return [...net].map(([ref_id, total_paid]) => ({
+            ref_id,
+            total_paid: total_paid.toString(),
         }));
     },
 
@@ -262,11 +280,19 @@ export const PaymentService = {
     /** Sum of Payment.amount for a given (ref_type, ref_id) -- the read-time
      * substitute for mutating the referenced record's due_amount. */
     async getTotalPaidForRef(ref_type: RefType, ref_id: string) {
-        const result = await prisma.payment.aggregate({
-            where: { ref_type, ref_id, direction: DIRECTION[ref_type] },
+        const grouped = await prisma.payment.groupBy({
+            by: ["ref_type"],
+            where: { ...settling(ref_type), ref_id },
             _sum: { amount: true },
         });
-        return { ref_type, ref_id, total_paid: result._sum.amount ?? new Prisma.Decimal(0) };
+        const total_paid = grouped.reduce(
+            (sum, row) =>
+                row.ref_type === "SALE_REFUND"
+                    ? sum.minus(row._sum.amount ?? 0)
+                    : sum.plus(row._sum.amount ?? 0),
+            new Prisma.Decimal(0),
+        );
+        return { ref_type, ref_id, total_paid };
     },
 };
 

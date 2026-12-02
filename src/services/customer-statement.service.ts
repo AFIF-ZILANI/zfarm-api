@@ -10,19 +10,30 @@ import { Prisma } from "../../prisma/generated/prisma/client";
  *
  * Same shape as the supplier statement (supplier-statement.service.ts) so one web card can show both.
  * Using an advance on a sale adds no line: the earlier payment and the sale already balance.
+ * A sale return is a credit line (RETURN, what it took off the sale); money a return gave back is a debit
+ * line (SALE_REFUND). A return kept as advance shows the same give-back plus the advance received, so the
+ * closing balance still agrees with customerBalance.
  *
  * ponytail: the whole history is read to run the balance, then cut to the range -- a few hundred rows per
  * customer. Start from a stored month-end balance if one customer ever has tens of thousands.
  */
 
-export type StatementKind = "OPENING" | "SALE" | "BIRD_SALE" | "PAYMENT" | "ADVANCE_REFUND";
+export type StatementKind =
+    | "OPENING"
+    | "SALE"
+    | "BIRD_SALE"
+    | "PAYMENT"
+    | "RETURN"
+    | "SALE_REFUND"
+    | "ADVANCE_REFUND";
 export type StatementLine = {
     id: string;
     kind: StatementKind;
     date: Date;
     label: string;
-    /** What it adds to the balance (old balance, sale, advance given back), or null for a payment. */
+    /** What it adds to the balance (old balance, sale, money given back), or null for a credit. */
     adds: string | null;
+    /** What it takes off the balance (a payment, or a return's credit), or null. */
     paid: string | null;
     balance: string;
     /** The sale or bird sale the line is about, or null. */
@@ -37,7 +48,15 @@ export type StatementLine = {
 };
 
 const D = (v: Prisma.Decimal | number | null | undefined) => new Prisma.Decimal(v ?? 0);
-const ORDER: StatementKind[] = ["OPENING", "SALE", "BIRD_SALE", "PAYMENT", "ADVANCE_REFUND"];
+const ORDER: StatementKind[] = [
+    "OPENING",
+    "SALE",
+    "BIRD_SALE",
+    "PAYMENT",
+    "RETURN",
+    "SALE_REFUND",
+    "ADVANCE_REFUND",
+];
 /** The farm day a line belongs to. Date-only rows are midnight UTC and keep their own day; an instant (an
  * ingested bird sale, a payment taken at 04:30 Dhaka) goes to the Dhaka farm day, not the UTC one. */
 const dayOf = (d: Date) => farmDay(d).toISOString().slice(0, 10);
@@ -46,29 +65,38 @@ type Entry = Omit<StatementLine, "adds" | "paid" | "balance"> & {
     amount: Prisma.Decimal;
     created_at: Date;
 };
-const isPaid = (k: StatementKind) => k === "PAYMENT";
+/** Takes off the balance: money received, or a sale return's credit. */
+const isCredit = (k: StatementKind) => k === "PAYMENT" || k === "RETURN";
 
 async function entriesFor(customer_id: string): Promise<Entry[]> {
     const customer = await prisma.customers.findUnique({ where: { id: customer_id } });
     if (!customer) throw AppError.notFound("Customer");
     const where = { customer_id };
-    const [sales, birdSales, groups] = await Promise.all([
+    const [sales, birdSales, groups, returns] = await Promise.all([
         prisma.sale.findMany({ where }),
         prisma.birdSale.findMany({ where }),
         prisma.customerPayment.findMany({
             where,
             include: { payments: true, instrument: { select: { label: true } } },
         }),
+        prisma.saleReturn.findMany({ where: { sale: where } }),
     ]);
     const direct = await prisma.payment.findMany({
         where: {
             customer_payment_id: null,
             OR: [
-                { ref_type: "SALE", ref_id: { in: sales.map((s) => s.id) } },
+                // SALE_REFUND: money a sale return gave back, against the sale.
+                {
+                    ref_type: { in: ["SALE", "SALE_REFUND"] },
+                    ref_id: { in: sales.map((s) => s.id) },
+                },
                 { ref_type: "BIRD_SALE", ref_id: { in: birdSales.map((s) => s.id) } },
             ],
         },
-        include: { to_instrument: { select: { label: true } } },
+        include: {
+            to_instrument: { select: { label: true } },
+            from_instrument: { select: { label: true } },
+        },
     });
 
     const billDate = new Map<string, Date>();
@@ -131,6 +159,19 @@ async function entriesFor(customer_id: string): Promise<Entry[]> {
                     ],
                 });
         }
+    for (const r of returns)
+        out.push({
+            ...blank,
+            id: r.id,
+            kind: "RETURN",
+            date: r.return_date,
+            label: "Return",
+            ref_type: "SALE",
+            ref_id: r.sale_id,
+            note: r.reason,
+            amount: r.credit,
+            created_at: r.created_at,
+        });
     for (const g of groups) {
         const refund = g.direction === "OUTGOING";
         const rank = { CUSTOMER_OPENING: 0, SALE: 1, BIRD_SALE: 1, CUSTOMER_ADVANCE: 2 } as Record<
@@ -168,6 +209,23 @@ async function entriesFor(customer_id: string): Promise<Entry[]> {
         });
     }
     for (const p of direct) {
+        if (p.ref_type === "SALE_REFUND") {
+            out.push({
+                ...blank,
+                id: p.id,
+                kind: "SALE_REFUND",
+                date: p.payment_date,
+                label: "Money given back",
+                ref_type: "SALE",
+                ref_id: p.ref_id,
+                account: p.from_instrument?.label ?? null,
+                transaction_ref: p.transaction_ref,
+                note: p.note,
+                amount: p.amount,
+                created_at: p.created_at,
+            });
+            continue;
+        }
         const ref_type = p.ref_type === "SALE" ? "SALE" : "BIRD_SALE";
         out.push({
             ...blank,
@@ -208,19 +266,19 @@ export const CustomerStatementService = {
         for (const { amount, created_at: _, ...e } of await entriesFor(customer_id)) {
             const day = dayOf(e.date);
             if (q.to !== undefined && day > q.to) break;
-            balance = isPaid(e.kind) ? balance.minus(amount) : balance.plus(amount);
+            balance = isCredit(e.kind) ? balance.minus(amount) : balance.plus(amount);
             if (q.from !== undefined && day < q.from) {
                 forward = balance;
                 continue;
             }
             if (e.kind === "SALE" || e.kind === "BIRD_SALE") sold = sold.plus(amount);
-            if (isPaid(e.kind)) received = received.plus(amount);
+            if (e.kind === "PAYMENT") received = received.plus(amount);
             lines.push({
                 ...e,
                 // The day it is filed under, so what is shown always agrees with from / to.
                 date: farmDay(e.date),
-                adds: isPaid(e.kind) ? null : amount.toFixed(2),
-                paid: isPaid(e.kind) ? amount.toFixed(2) : null,
+                adds: isCredit(e.kind) ? null : amount.toFixed(2),
+                paid: isCredit(e.kind) ? amount.toFixed(2) : null,
                 balance: balance.toFixed(2),
             });
         }

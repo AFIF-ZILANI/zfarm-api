@@ -1,6 +1,7 @@
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
 import prisma from "@lib/db";
-import { houseNumber } from "@lib/test-fixtures";
+import { houseNumber, purgeAuditLog, sharedInstrumentId } from "@lib/test-fixtures";
+import { cleanReturnedSales, makeReturnedSale } from "@lib/returned-sale-fixture";
 import { birdDaysByMonth } from "@lib/bird-days";
 import { SharedCostService, splitByWeight } from "./shared-cost.service";
 import { BatchPnlService } from "./batch-pnl.service";
@@ -107,6 +108,7 @@ describe("bird-days, shared costs and the batch statement", () => {
         await prisma.weightRecords.deleteMany({ where: { batch_id: { in: [ids.a, ids.b] } } }); // the Day-1 start weight
         await prisma.batches.deleteMany({ where: { id: { in: [ids.a, ids.b] } } });
         await prisma.houses.deleteMany({ where: { id: ids.house } });
+        await purgeAuditLog({ where: { changed_by_id: ids.profile } });
         await prisma.profiles.deleteMany({ where: { id: ids.profile } });
     });
 
@@ -218,6 +220,36 @@ describe("bird-days, shared costs and the batch statement", () => {
             await prisma.saleItem.deleteMany({ where: { sale_id: { in: sales.map((x) => x.id) } } });
             await prisma.sale.deleteMany({ where: { id: { in: sales.map((x) => x.id) } } });
             await prisma.item.delete({ where: { id: item.id } });
+            await prisma.weightRecords.deleteMany({ where: { batch_id: batch.id } });
+            await prisma.batches.delete({ where: { id: batch.id } });
+        }
+    });
+
+    test("other sales: a returned and refunded sale counts what stayed sold, and its cost net of what came back", async () => {
+        const batch = await prisma.batches.create({
+            data: {
+                batch_code: `PNL-D-${crypto.randomUUID()}`,
+                breed: "CLASSIC",
+                starting_date: new Date(Date.UTC(2008, 2, 1)),
+                expected_selling_date: new Date(Date.UTC(2008, 2, 31)),
+                initial_chick_count: 10,
+            },
+        });
+        // 900, all paid; a bag (180) came back and was refunded; the five bags cost 500, a fifth of it back with the bag.
+        const sale = await makeReturnedSale({
+            actor: ids.profile,
+            account: await sharedInstrumentId(),
+            date: new Date(Date.UTC(2008, 2, 20)),
+            batch_id: batch.id,
+            cost: 500,
+        });
+        try {
+            const st = await BatchPnlService.statement(batch.id);
+            expect(st.revenue.other_sales).toBe(720);
+            expect(st.other_sales_cost).toBe(400);
+            expect(st.contribution).toBe(320);
+        } finally {
+            await cleanReturnedSales([sale]);
             await prisma.weightRecords.deleteMany({ where: { batch_id: batch.id } });
             await prisma.batches.delete({ where: { id: batch.id } });
         }

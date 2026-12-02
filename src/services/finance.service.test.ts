@@ -1,7 +1,14 @@
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
 import prisma from "@lib/db";
-import { FinanceService } from "./finance.service";
-import { houseNumber, sharedInstrumentId, sharedWarehouseId } from "@lib/test-fixtures";
+import { FinanceService, balancesAt } from "./finance.service";
+import {
+    houseNumber,
+    purgeAuditLog,
+    sharedInstrumentId,
+    sharedWarehouseId,
+} from "@lib/test-fixtures";
+import { cleanReturnedSales, makeReturnedSale } from "@lib/returned-sale-fixture";
+import { cleanCustomers, makeCustomer } from "@lib/customer-test-fixtures";
 
 // Everything is dated March 2010 (with one February purchase), years before any real or simulated data, so
 // the period figures are exactly this scenario's.
@@ -303,5 +310,88 @@ describe("FinanceService", () => {
         }
         // this scenario's walk-in sales are over 60 days old
         expect(receivables.buckets.d60_plus).toBeGreaterThanOrEqual(2400);
+    });
+
+    // Dated March 2011, after the scenario above, so its balances are measured as a change from before.
+    describe("sales with returns and refunds", () => {
+        const e = (day: number, month = 2) => new Date(Date.UTC(2011, month, day));
+        const midway = e(15); // sold and paid, not yet returned
+        const monthEnd = e(1, 3);
+        const returnedIds: string[] = [];
+        let customer: string;
+        let base: {
+            mid: Awaited<ReturnType<typeof balancesAt>>;
+            end: Awaited<ReturnType<typeof balancesAt>>;
+            owed: number;
+        };
+
+        beforeAll(async () => {
+            const account = await sharedInstrumentId();
+            customer = await makeCustomer();
+            base = {
+                mid: await balancesAt(midway),
+                end: await balancesAt(monthEnd),
+                owed: (await FinanceService.owed(1)).receivables.total,
+            };
+            const actor = ids.profile;
+            // Each is 900, sold on the 10th, with a bag (180) coming back on the 20th:
+            // A paid in full and refunded; B paid 500, so the 180 comes off the 400 still owed; C paid in full and the 180 kept as advance.
+            returnedIds.push(
+                await makeReturnedSale({ actor, account, date: e(10), return_date: e(20) }),
+                await makeReturnedSale({
+                    actor,
+                    account,
+                    date: e(10),
+                    return_date: e(20),
+                    paid: 500,
+                }),
+                await makeReturnedSale({
+                    actor,
+                    account,
+                    date: e(10),
+                    return_date: e(20),
+                    customer_id: customer,
+                    how: "ADVANCE",
+                }),
+            );
+        });
+        afterAll(async () => {
+            await cleanReturnedSales(returnedIds);
+            await cleanCustomers({ customers: [customer], accounts: [], profiles: [] });
+            await purgeAuditLog({ where: { changed_by_id: ids.profile } });
+        });
+
+        const moved = (after: Awaited<ReturnType<typeof balancesAt>>, was: typeof after) =>
+            Object.fromEntries(
+                (["cash", "receivables", "customer_advances"] as const).map((k) => [
+                    k,
+                    after[k].minus(was[k]).toFixed(2),
+                ]),
+            );
+
+        test("revenue is the sales less what came back", async () => {
+            const { current } = await FinanceService.summary({ from: e(1), to: monthEnd });
+            expect(current.revenue).toBe(3 * 720);
+        });
+
+        test("receivables and the advance count a return and a refund only once they are dated", async () => {
+            // The 20th hasn't come: everyone paid what they owed, B still owes 400, nothing is held as advance.
+            expect(moved(await balancesAt(midway), base.mid)).toEqual({
+                cash: "2300.00",
+                receivables: "400.00",
+                customer_advances: "0.00",
+            });
+            // After it: A's 180 went out, B owes 400 - 180 = 220, C's 180 moved out of the till and back in as an advance.
+            expect(moved(await balancesAt(monthEnd), base.end)).toEqual({
+                cash: "2120.00",
+                receivables: "220.00",
+                customer_advances: "180.00",
+            });
+        });
+
+        test("the aged receivables list nets them too", async () => {
+            const { receivables } = await FinanceService.owed(1);
+            expect(receivables.total - base.owed).toBeCloseTo(220, 2);
+        });
     });
 });

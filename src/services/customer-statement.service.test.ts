@@ -18,12 +18,14 @@ import {
     makeProfile,
     makeSale,
 } from "@lib/customer-test-fixtures";
+import { cleanReturnedSales, makeReturnedSale } from "@lib/returned-sale-fixture";
 
 // 2012: a year no other customer fixture uses.
 const at = (d: number, m = 11) => new Date(Date.UTC(2012, m - 1, d));
 let profileId: string;
 let account: string;
 const customers: string[] = [];
+const returned: string[] = [];
 const customer = async (over = {}) => {
     const id = await makeCustomer(over);
     customers.push(id);
@@ -40,7 +42,23 @@ beforeAll(async () => {
     profileId = await makeProfile("Customer Statement");
     account = await makeAccount("Customer statement cash");
 });
-afterAll(() => cleanCustomers({ customers, accounts: [account], profiles: [profileId] }));
+afterAll(async () => {
+    await cleanReturnedSales(returned);
+    await cleanCustomers({ customers, accounts: [account], profiles: [profileId] });
+});
+/** A 900 sale of the 3rd, paid in full, a bag (180) back on the 10th and the 180 refunded or kept as advance. */
+const returnedSale = async (customer_id: string, how: "REFUND" | "ADVANCE") => {
+    const id = await makeReturnedSale({
+        actor: profileId,
+        account,
+        date: at(3),
+        return_date: at(10),
+        customer_id,
+        how,
+    });
+    returned.push(id);
+    return id;
+};
 
 describe("statement", () => {
     test("old balance, sale, payment: the range brings the earlier balance forward", async () => {
@@ -240,6 +258,63 @@ describe("statement", () => {
         expect(s.closing).toBe(owed.minus(advance).toFixed(2));
         expect(s.closing).toBe("-150.00");
         // And the last line's running balance is the closing one.
+        expect(s.lines.at(-1)!.balance).toBe(s.closing);
+    });
+
+    test("a return is a credit and the money given back a debit, so a refunded return nets to nothing", async () => {
+        const id = await customer();
+        const sale = await returnedSale(id, "REFUND");
+        const s = await statement(id);
+        expect(s.lines.map((l) => [l.kind, l.label, l.adds, l.paid, l.balance])).toEqual([
+            ["SALE", "Sale", "900.00", null, "900.00"],
+            ["PAYMENT", "Received", null, "900.00", "0.00"],
+            ["RETURN", "Return", null, "180.00", "-180.00"],
+            ["SALE_REFUND", "Money given back", "180.00", null, "0.00"],
+        ]);
+        expect(s.lines[2]).toMatchObject({
+            ref_type: "SALE",
+            ref_id: sale,
+            note: "Came back",
+            customer_payment_id: null,
+        });
+        expect(s.lines[2]!.date.toISOString().slice(0, 10)).toBe("2012-11-10");
+        expect(s.lines[3]).toMatchObject({
+            ref_type: "SALE",
+            ref_id: sale,
+            account: "Customer statement cash",
+            customer_payment_id: null,
+        });
+        // Only money received counts as received; only sales as sold.
+        expect([s.closing, s.sold, s.received]).toEqual(["0.00", "900.00", "900.00"]);
+        const { owed, advance } = await customerBalance(prisma, id);
+        expect([owed.toFixed(2), advance.toFixed(2)]).toEqual(["0.00", "0.00"]);
+    });
+
+    test("one return refunded, one kept as advance: the statement still closes at owed less advance", async () => {
+        const id = await customer();
+        await returnedSale(id, "REFUND");
+        await returnedSale(id, "ADVANCE");
+        // A third sale, unpaid, with nothing yet returned, so something is still owed.
+        await makeSale(id, profileId, 250, at(12));
+        const s = await statement(id);
+        // The 10th: the 180 kept as advance is received, then both returns credit, then both refunds go out.
+        expect(s.lines.map((l) => [l.kind, l.balance])).toEqual([
+            ["SALE", "900.00"],
+            ["SALE", "1800.00"],
+            ["PAYMENT", "900.00"],
+            ["PAYMENT", "0.00"],
+            ["PAYMENT", "-180.00"],
+            ["RETURN", "-360.00"],
+            ["RETURN", "-540.00"],
+            ["SALE_REFUND", "-360.00"],
+            ["SALE_REFUND", "-180.00"],
+            ["SALE", "70.00"],
+        ]);
+        expect(s.lines[4]!.settled).toEqual([{ label: "Advance", amount: "180.00" }]);
+        const { owed, advance } = await customerBalance(prisma, id);
+        expect([owed.toFixed(2), advance.toFixed(2)]).toEqual(["250.00", "180.00"]);
+        expect(s.closing).toBe(owed.minus(advance).toFixed(2));
+        expect(s.closing).toBe("70.00");
         expect(s.lines.at(-1)!.balance).toBe(s.closing);
     });
 });

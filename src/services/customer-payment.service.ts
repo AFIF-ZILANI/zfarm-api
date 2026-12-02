@@ -52,7 +52,13 @@ async function openBills(tx: Tx, customer_id: string) {
     const [sales, birdSales] = await Promise.all([
         tx.sale.findMany({
             where,
-            select: { id: true, sale_date: true, created_at: true, total: true },
+            select: {
+                id: true,
+                sale_date: true,
+                created_at: true,
+                total: true,
+                returned_total: true,
+            },
         }),
         tx.birdSale.findMany({
             where,
@@ -75,7 +81,8 @@ async function openBills(tx: Tx, customer_id: string) {
             ref_type: "SALE" as BillType,
             sale_date: s.sale_date,
             created_at: s.created_at,
-            total: s.total,
+            // What's left of the sale after its returns, so the bill's total and due agree.
+            total: s.total.minus(s.returned_total),
             due: sm.get(s.id)!.due,
         })),
         ...birdSales.map((s) => ({

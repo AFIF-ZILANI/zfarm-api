@@ -7,7 +7,14 @@ import { AnalyticsService, kgPerBaseUnit } from "./analytics.service";
 import { Prisma } from "../../prisma/generated/prisma/client";
 import { AppError } from "@lib/app-error";
 import { farmDay } from "@lib/farm-day";
-import { houseNumber, sharedWarehouseId, purgeAuditLog } from "@lib/test-fixtures";
+import {
+    houseNumber,
+    sharedInstrumentId,
+    sharedWarehouseId,
+    purgeAuditLog,
+} from "@lib/test-fixtures";
+import { cleanReturnedSales, makeReturnedSale } from "@lib/returned-sale-fixture";
+import { cleanCustomers, makeCustomer } from "@lib/customer-test-fixtures";
 
 let houseId: string;
 let profileId: string;
@@ -439,6 +446,51 @@ describe("AnalyticsService", () => {
             await prisma.saleItem.deleteMany({ where: { sale_id: wasteSale.id } });
             await prisma.sale.delete({ where: { id: wasteSale.id } });
             await prisma.item.delete({ where: { id: wasteItem.id } });
+        }
+    });
+
+    test("revenue, dues, product lines and debtors net out returns and refunds", async () => {
+        const account = await sharedInstrumentId();
+        const customer = await makeCustomer();
+        const thisMonth = new Date().toISOString().slice(0, 7);
+        const snap = async () => {
+            const [dash, months, lines] = await Promise.all([
+                AnalyticsService.financialDashboard({}),
+                AnalyticsService.revenueVsExpenses(1),
+                AnalyticsService.salesByProductLine(30),
+            ]);
+            return {
+                revenue: dash.revenue.toNumber(),
+                receivables: dash.outstanding_receivables.toNumber(),
+                month: parseFloat(months.find((r) => r.month === thisMonth)!.revenue),
+                line: parseFloat(lines.find((r) => r.category === "OTHER")?.revenue ?? "0"),
+            };
+        };
+        const before = await snap();
+        const ids: string[] = [];
+        try {
+            // Both 900 with a bag (180) back. A was paid in full and refunded; B (a customer's) paid 500, so the credit
+            // comes off the 400 still owed and leaves 220.
+            ids.push(
+                await makeReturnedSale({ actor: profileId, account, date: new Date() }),
+                await makeReturnedSale({
+                    actor: profileId,
+                    account,
+                    date: new Date(),
+                    paid: 500,
+                    customer_id: customer,
+                }),
+            );
+            const after = await snap();
+            expect(after.revenue - before.revenue).toBeCloseTo(1440, 2);
+            expect(after.receivables - before.receivables).toBeCloseTo(220, 2);
+            expect(after.month - before.month).toBeCloseTo(1440, 2);
+            expect(after.line - before.line).toBeCloseTo(1440, 2);
+            const debtors = await AnalyticsService.topOutstandingCustomers(100_000);
+            expect(debtors.find((d) => d.customer_id === customer)?.due).toBe("220");
+        } finally {
+            await cleanReturnedSales(ids);
+            await cleanCustomers({ customers: [customer], accounts: [], profiles: [] });
         }
     });
 

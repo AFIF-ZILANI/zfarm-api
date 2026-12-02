@@ -163,9 +163,12 @@ export const SaleService = {
 
     /** Whole-set totals for the Sales KPI row. The list endpoint's `limit` is
      * capped at 100, so these can never be summed client-side from a page of
-     * results. total_due nets every SALE payment off the due snapshots --
-     * exact only because PaymentService.create refuses to overpay a row, so
-     * no row's outstanding can be negative and skew the sum. */
+     * results. Revenue is the sales' totals less what returns credited; total_due
+     * nets every SALE payment off the due snapshots, less those credits, and adds
+     * back what returns gave back (SALE_REFUND) -- lib/sale-money.ts's formula, summed.
+     * Exact only because PaymentService.create refuses to overpay a row, so
+     * no row's outstanding can be negative and skew the sum. A cancelled sale is just
+     * one returned in full, so it nets to zero with no status filter. */
     async summary(query: SalesSummaryQuery) {
         const where = buildWhere(query);
         // Unfiltered (the common Sales-page load): every SALE payment belongs to some sale, so
@@ -177,32 +180,39 @@ export const SaleService = {
             prisma.sale.aggregate({
                 where,
                 _count: { _all: true },
-                _sum: { due_amount: true, total: true },
+                _sum: { due_amount: true, total: true, returned_total: true },
             }),
             // ponytail: for a filtered summary the id list feeds the payment aggregate so it nets
             // off only its own sales. Swap for a raw JOIN if a filter ever matches thousands.
             unfiltered ? [] : prisma.sale.findMany({ where, select: { id: true } }),
-            prisma.sale.aggregate({ where: costed, _sum: { total: true } }),
+            prisma.sale.aggregate({ where: costed, _sum: { total: true, returned_total: true } }),
             prisma.saleItem.aggregate({ where: { sale: costed }, _sum: { cost_total: true } }),
             prisma.sale.count({ where: { AND: [where, { items: { some: { cost_total: null } } }] } }),
         ]);
-        const paid = await prisma.payment.aggregate({
+        const payments = await prisma.payment.groupBy({
+            by: ["ref_type"],
             where: {
-                ref_type: "SALE",
+                ref_type: { in: ["SALE", "SALE_REFUND"] },
                 ...(!unfiltered && { ref_id: { in: ids.map((row) => row.id) } }),
             },
             _sum: { amount: true },
         });
-        const due = (aggregate._sum.due_amount ?? new Prisma.Decimal(0)).minus(
-            paid._sum.amount ?? new Prisma.Decimal(0),
-        );
+        const zero = new Prisma.Decimal(0);
+        const sumOf = (t: string) => payments.find((p) => p.ref_type === t)?._sum.amount ?? zero;
+        const paid = sumOf("SALE").minus(sumOf("SALE_REFUND"));
+        const revenue = (aggregate._sum.total ?? zero).minus(aggregate._sum.returned_total ?? zero);
+        const due = (aggregate._sum.due_amount ?? zero)
+            .minus(aggregate._sum.returned_total ?? zero)
+            .minus(paid);
         return {
             count: aggregate._count._all,
-            total_revenue: (aggregate._sum.total ?? new Prisma.Decimal(0)).toString(),
+            total_revenue: revenue.toString(),
             total_due: due.toString(),
-            // Over the fully costed sales only: their revenue (net of discounts) less cost_known is gross_profit.
-            cost_known: (costedCost._sum.cost_total ?? new Prisma.Decimal(0)).toFixed(2),
-            gross_profit: (costedSales._sum.total ?? new Prisma.Decimal(0))
+            // Over the fully costed sales only: their revenue (net of discounts and returns) less cost_known
+            // (a return takes its stock's cost back off the line) is gross_profit.
+            cost_known: (costedCost._sum.cost_total ?? zero).toFixed(2),
+            gross_profit: (costedSales._sum.total ?? zero)
+                .minus(costedSales._sum.returned_total ?? zero)
                 .minus(costedCost._sum.cost_total ?? 0)
                 .toFixed(2),
             cost_unknown_count: unknown,
