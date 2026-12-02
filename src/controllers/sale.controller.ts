@@ -5,7 +5,7 @@ import { sendSuccess, sendList } from "@lib/response";
 import { getValid } from "@lib/valid";
 import { SaleService } from "@services/sale.service";
 import { SaleReturnService } from "@services/sale-return.service";
-import type { CreateSaleReturnInput } from "@validators/sale-return.validator";
+import type { CancelSaleInput, CreateSaleReturnInput } from "@validators/sale-return.validator";
 import type {
     CreateSaleInput,
     ListSalesQuery,
@@ -63,6 +63,17 @@ export const SaleController = {
                 await getActorId(c),
             );
             return sendSuccess(c, saleReturn, "Return recorded", 201);
+        });
+    },
+
+    async cancel(c: Context) {
+        return withHandler(c, async () => {
+            const saleReturn = await SaleReturnService.cancel(
+                c.req.param("id") ?? "",
+                getValid<CancelSaleInput>(c, "json"),
+                await getActorId(c),
+            );
+            return sendSuccess(c, saleReturn, "Sale cancelled", 201);
         });
     },
 };

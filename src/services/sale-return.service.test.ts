@@ -17,7 +17,7 @@ import { PaymentInstrumentService } from "./payment-instrument.service";
 import { PaymentService } from "./payment.service";
 import { CustomerPaymentService } from "./customer-payment.service";
 import { receiveInput } from "@validators/customer-payment.validator";
-import { createSaleReturnSchema } from "@validators/sale-return.validator";
+import { cancelSaleSchema, createSaleReturnSchema } from "@validators/sale-return.validator";
 import { createPaymentSchema } from "@validators/payment.validator";
 
 let wh: string;
@@ -64,6 +64,53 @@ const ret = (sale_id: string, body: Record<string, unknown>) =>
         createSaleReturnSchema.parse({ return_date: today, reason: "Came back", ...body }),
         actor,
     );
+const cancelIt = (sale_id: string, body: Record<string, unknown> = {}) =>
+    SaleReturnService.cancel(
+        sale_id,
+        cancelSaleSchema.parse({ return_date: today, reason: "Changed their mind", ...body }),
+        actor,
+    );
+/** A QR sale of `quantity` packs at 80 each. */
+const qr = (quantity: number, over: Record<string, unknown> = {}) =>
+    sell({
+        kind: "CODED",
+        warehouse_id: undefined,
+        items: [{ item_id: coded, quantity, unit_price: 80 }],
+        ...over,
+    });
+/** `count` more sealed bottles of the QR item, 100 each, with the stock they came in as. */
+const freshLot = async (count: number) => {
+    const row = await prisma.purchaseItem.create({
+        data: {
+            purchase_id: purchaseId,
+            item_id: coded,
+            quantity: count * 100,
+            unit: "LITER",
+            base_quantity: count * 100,
+            unit_count: count,
+            unit_price: 1,
+            total_price: count * 100,
+        },
+    });
+    const ids = Array.from({ length: count }, () => crypto.randomUUID());
+    await prisma.stockUnit.createMany({
+        data: ids.map((id) => ({ id, purchase_item_id: row.id, status: "BOUND" as const })),
+    });
+    await prisma.stockLedger.create({
+        data: {
+            item_id: coded,
+            quantity: count * 100,
+            direction: "IN",
+            reason: "PURCHASE",
+            ref_type: "PURCHASE",
+            ref_id: row.id,
+            location_type: "WAREHOUSE",
+            location_id: wh,
+            idempotency_key: crypto.randomUUID(),
+        },
+    });
+    return ids;
+};
 const lineOf = async (sale_id: string, i = 0) =>
     (await prisma.saleItem.findMany({ where: { sale_id }, orderBy: { id: "asc" } })).sort(
         (a, b) => Number(a.total_price) - Number(b.total_price),
@@ -567,5 +614,194 @@ describe("SaleReturnService", () => {
                 ret(c.id, { lines: [{ sale_item_id: (await lineOf(c.id)).id, quantity: 1 }] }),
             ),
         ).toStartWith("409");
+    });
+    test("cancel: a part-scanned paid QR sale -- every bottle back, the paid money refunded, nothing due", async () => {
+        const bottles = await freshLot(5);
+        const s = await qr(5, {
+            customer_id: customer,
+            paid_amount: 200,
+            paid_to_instrument_id: account,
+        });
+        const line = await lineOf(s.id);
+        for (const id of bottles.slice(0, 3)) await SaleScanService.scan(s.id, id, actor);
+        const before = await cash();
+
+        expect(await refusal(cancelIt(s.id))).toBe("400 Say how the money goes back");
+        expect(cancelSaleSchema.safeParse({ return_date: today, reason: " " }).success).toBe(false);
+        const r = await cancelIt(s.id, { money_back: { how: "REFUND", instrument_id: account } });
+        expect([r.credit.toFixed(2), r.refund.toFixed(2)]).toEqual(["400.00", "200.00"]);
+
+        const units = await prisma.stockUnit.findMany({ where: { id: { in: bottles } } });
+        expect(units.every((u) => u.status === "BOUND" && u.sale_item_id === null)).toBe(true);
+        expect(
+            await prisma.stockLedger.count({
+                where: { ref_id: { in: bottles }, reason: "SALE_RETURN" },
+            }),
+        ).toBe(3);
+        expect((await cash()) - before).toBe(-200);
+        const m = await money(s.id);
+        expect([m.paid.toFixed(2), m.due.toFixed(2)]).toEqual(["0.00", "0.00"]);
+        const sale = await prisma.sale.findUniqueOrThrow({ where: { id: s.id } });
+        expect(sale).toMatchObject({ status: "CANCELLED", cancel_reason: "Changed their mind" });
+        expect(sale.cancelled_by_id).toBe(actor);
+        expect(sale.cancelled_at).toBeInstanceOf(Date);
+        expect(sale.returned_total.toFixed(2)).toBe("400.00");
+        const after = await prisma.saleItem.findUniqueOrThrow({ where: { id: line.id } });
+        expect(after.returned_quantity.toNumber()).toBe(5);
+        expect(after.cost_total!.toFixed(2)).toBe("0.00");
+        const audits = await prisma.auditLog.findMany({
+            where: { record_id: s.id, table_name: "Sale", action: "UPDATE" },
+        });
+        expect(audits.map((a) => a.note)).toEqual(["Sale cancelled: Changed their mind"]);
+        expect(await prisma.auditLog.count({ where: { record_id: r.id } })).toBe(1);
+    });
+
+    test("after unscanned packs are returned the line is full at what's left", async () => {
+        const bottles = await freshLot(5);
+        const s = await qr(5);
+        const line = await lineOf(s.id);
+        for (const id of bottles.slice(0, 3)) await SaleScanService.scan(s.id, id, actor);
+        await ret(s.id, { lines: [{ sale_item_id: line.id, unscanned: 2 }] });
+        const attempt = SaleScanService.scan(s.id, bottles[3]!, actor);
+        await expect(attempt).rejects.toMatchObject({ status: 409 });
+        await expect(attempt).rejects.toThrow(/^All 3 .* packs are already scanned$/);
+        expect(await SaleScanService.get(s.id)).toMatchObject({
+            lines: [{ scanned: 3, quantity: 3 }],
+        });
+        expect((await SaleScanService.waiting()).some((w) => w.id === s.id)).toBe(false);
+    });
+
+    test("cancel: a STOCK sale already part returned takes back only what's left", async () => {
+        const s = await bags(
+            [
+                [5, 100],
+                [3, 50],
+            ],
+            { discount_type: "FLAT", discount_value: 50 },
+        );
+        const line = await lineOf(s.id, 1);
+        const before = await onHand(); // 8 bags are out
+        await ret(s.id, { lines: [{ sale_item_id: line.id, quantity: 2 }] });
+        await cancelIt(s.id);
+
+        expect(await onHand()).toBe(before + 8);
+        const sale = await prisma.sale.findUniqueOrThrow({ where: { id: s.id } });
+        expect(sale.status).toBe("CANCELLED");
+        expect(sale.returned_total.toFixed(2)).toBe(sale.total.toFixed(2));
+        const lines = await prisma.saleItem.findMany({ where: { sale_id: s.id } });
+        expect(lines.every((l) => l.returned_quantity.equals(l.quantity))).toBe(true);
+        const back = await prisma.stockLedger.aggregate({
+            where: { ref_id: s.id, item_id: bag, reason: "SALE_RETURN" },
+            _sum: { quantity: true },
+        });
+        expect(back._sum.quantity!.toNumber()).toBe(8);
+        // Unpaid: no money rows at all.
+        expect(await prisma.payment.count({ where: { ref_id: s.id } })).toBe(0);
+        expect(await refusal(cancelIt(s.id))).toBe(
+            "409 This sale is cancelled -- nothing more can come back",
+        );
+    });
+
+    test("cancel: keep the paid money as the customer's advance", async () => {
+        const id = await makeCustomer();
+        extraCustomers.push(id);
+        const s = await bags([[2, 100]], {
+            customer_id: id,
+            paid_amount: 200,
+            paid_to_instrument_id: account,
+        });
+        const before = await cash();
+        const r = await cancelIt(s.id, { money_back: { how: "ADVANCE" } });
+        expect([r.refund.toFixed(2), r.to_advance.toFixed(2)]).toEqual(["0.00", "200.00"]);
+        expect((await customerBalance(prisma, id)).advance.toNumber()).toBe(200);
+        expect(await cash()).toBe(before);
+    });
+
+    test("cancel: a sale with nothing left to return can't be cancelled", async () => {
+        const s = await bags([[2, 10]]);
+        await ret(s.id, { lines: [{ sale_item_id: (await lineOf(s.id)).id, quantity: 2 }] });
+        expect(await refusal(cancelIt(s.id))).toBe(
+            "409 Everything on this sale already came back -- there's nothing left to cancel",
+        );
+        expect((await prisma.sale.findUniqueOrThrow({ where: { id: s.id } })).status).toBe(
+            "ACTIVE",
+        );
+    });
+
+    test("cancel and a scan racing: no bottle stays sold on the cancelled sale", async () => {
+        const bottles = await freshLot(3);
+        const s = await qr(3);
+        const line = await lineOf(s.id);
+        await SaleScanService.scan(s.id, bottles[0]!, actor);
+        const [scan] = await Promise.allSettled([
+            SaleScanService.scan(s.id, bottles[1]!, actor),
+            cancelIt(s.id),
+        ]);
+        if (scan.status === "rejected")
+            expect(scan.reason).toMatchObject({ status: 409, message: "This sale was cancelled" });
+        expect((await prisma.sale.findUniqueOrThrow({ where: { id: s.id } })).status).toBe(
+            "CANCELLED",
+        );
+        expect(await prisma.stockUnit.count({ where: { sale_item_id: line.id } })).toBe(0);
+        expect(
+            await prisma.stockUnit.count({ where: { id: { in: bottles }, status: "SOLD" } }),
+        ).toBe(0);
+        // Every bottle that went out came back.
+        const rows = await prisma.stockLedger.groupBy({
+            by: ["reason"],
+            where: { ref_id: { in: bottles }, reason: { in: ["SALE", "SALE_RETURN"] } },
+            _count: { _all: true },
+        });
+        const n = (reason: string) => rows.find((r) => r.reason === reason)?._count._all ?? 0;
+        expect(n("SALE_RETURN")).toBe(n("SALE"));
+    });
+
+    test("a line in other units can't bring back more than the sale took out", async () => {
+        const feed = await prisma.item.create({
+            data: {
+                name: `Return mixed ${crypto.randomUUID()}`,
+                normalized_key: `return mixed ${crypto.randomUUID()}`,
+                category: "OTHER",
+                unit: "KG",
+                itemUnits: { create: { unit: "BAG", factor_to_base: 50 } },
+            },
+        });
+        extraItems.push(feed.id);
+        await seedStock(feed.id, wh, 1000);
+        // 4 bags (200 kg) + 50 kg + 50 kg: one OUT row of 300 kg for the item.
+        const s = await sell({
+            items: [
+                { item_id: feed.id, quantity: 4, unit: "BAG", unit_price: 10 },
+                { item_id: feed.id, quantity: 50, unit: "KG", unit_price: 1 },
+                { item_id: feed.id, quantity: 50, unit: "KG", unit_price: 2 },
+            ],
+        });
+        const [bagLine, kgLine] = [await lineOf(s.id, 0), await lineOf(s.id, 1)];
+        const backIn = () =>
+            prisma.stockLedger
+                .findMany({
+                    where: { ref_id: s.id, reason: "SALE_RETURN" },
+                    orderBy: { occurred_at: "asc" },
+                })
+                .then((rows) => rows.map((r) => r.quantity.toNumber()));
+
+        // The bag is re-weighed after the sale: 4 bags now convert to 400 kg, but only 300 left.
+        await prisma.itemUnit.update({
+            where: { item_id_unit: { item_id: feed.id, unit: "BAG" } },
+            data: { factor_to_base: 100 },
+        });
+        await ret(s.id, { lines: [{ sale_item_id: bagLine.id, quantity: 4 }] });
+        expect(await backIn()).toEqual([300]);
+
+        // The row is used up: the rest of the item can't be put back, and nothing is written.
+        expect(
+            await refusal(ret(s.id, { lines: [{ sale_item_id: kgLine.id, quantity: 50 }] })),
+        ).toBe("409 All the stock this sale took out has already been put back");
+        expect(await backIn()).toEqual([300]);
+        expect(
+            (
+                await prisma.saleItem.findUniqueOrThrow({ where: { id: kgLine.id } })
+            ).returned_quantity.toNumber(),
+        ).toBe(0);
     });
 });

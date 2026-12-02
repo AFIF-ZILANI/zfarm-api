@@ -23,6 +23,14 @@ const returnLine = z
         path: ["bottle_ids"],
     });
 
+// Needed only when the credit is more than the sale still owes: the rest was paid and goes back.
+const moneyBack = z
+    .discriminatedUnion("how", [
+        z.object({ how: z.literal("REFUND"), instrument_id: z.string().uuid() }),
+        z.object({ how: z.literal("ADVANCE") }),
+    ])
+    .optional();
+
 export const createSaleReturnSchema = z.object({
     return_date: z.coerce.date(),
     reason: z.string().trim().min(1, "Say why it came back"),
@@ -32,13 +40,15 @@ export const createSaleReturnSchema = z.object({
         .refine((ls) => new Set(ls.map((l) => l.sale_item_id)).size === ls.length, {
             message: "A line is named twice",
         }),
-    // Needed only when the credit is more than the sale still owes: the rest was paid and goes back.
-    money_back: z
-        .discriminatedUnion("how", [
-            z.object({ how: z.literal("REFUND"), instrument_id: z.string().uuid() }),
-            z.object({ how: z.literal("ADVANCE") }),
-        ])
-        .optional(),
+    money_back: moneyBack,
+});
+
+/** Cancelling takes back every line's remainder, so there are no lines to pick. */
+export const cancelSaleSchema = z.object({
+    return_date: z.coerce.date(),
+    reason: z.string().trim().min(1, "Say why the sale is cancelled"),
+    money_back: moneyBack,
 });
 
 export type CreateSaleReturnInput = z.infer<typeof createSaleReturnSchema>;
+export type CancelSaleInput = z.infer<typeof cancelSaleSchema>;
