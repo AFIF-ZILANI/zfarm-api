@@ -971,8 +971,8 @@ describe("SaleService cost", () => {
         const s = await SaleService.summary(range);
         expect(s.count).toBe(4);
         expect(s.total_revenue).toBe("1550");
-        // every known cost: 220 + 110 + 0
-        expect(s.cost_known).toBe("330.00");
+        // the fully costed sales' cost: 220 + 0 (the 110 on the mixed sale is left out with its sale)
+        expect(s.cost_known).toBe("220.00");
         // (300 - 220) + (1000 - 0); the 50 and 200 sales have an unknown part, so they're left out
         expect(s.gross_profit).toBe("1080.00");
         expect(s.cost_unknown_count).toBe(2);

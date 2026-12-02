@@ -70,9 +70,11 @@ export const AnalyticsService = {
     },
 
     /** revenue - purchase cost (chicks, batch-linked) - direct expenses -
-     * depreciation share. Shared-period costs stay unallocated -- the
-     * bird-days formula that would distribute them is explicitly v2
-     * (system-design-arc.md §7), not guessed at here. */
+     * depreciation share - the cost of stock sold on the batch's other sales
+     * (`profit` is the statement's contribution, so it nets that too).
+     * Shared-period costs stay unallocated -- the bird-days formula that
+     * would distribute them is explicitly v2 (system-design-arc.md §7),
+     * not guessed at here. */
     async batchPnl(batchId: string) {
         // The statement is the source of truth; the flat fields are kept for existing callers
         // (batch detail page, simulations). `profit` is the contribution, before farm-wide costs.

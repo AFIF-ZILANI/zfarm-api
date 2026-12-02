@@ -210,6 +210,8 @@ describe("bird-days, shared costs and the batch statement", () => {
             const st = await BatchPnlService.statement(batch.id);
             expect(st.revenue.other_sales).toBe(120);
             expect(st.other_sales_cost).toBe(30);
+            // bird costs are untouched: the stock-sold cost is not a cost line or in `costs`
+            expect([st.costs, st.cost_lines]).toEqual([0, []]);
             expect(st.contribution).toBe(90);
             expect(st.net_profit).toBe(90);
         } finally {
