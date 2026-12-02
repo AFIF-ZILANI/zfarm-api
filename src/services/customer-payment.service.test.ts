@@ -19,12 +19,14 @@ import {
     makeProfile,
     makeSale,
 } from "@lib/customer-test-fixtures";
+import { cleanReturnedSales, makeReturnedSale } from "@lib/returned-sale-fixture";
 
 // 2011: a year no other fixture uses.
 const at = (d: number, m = 11) => new Date(Date.UTC(2011, m - 1, d));
 let profileId: string;
 let account: string;
 const customers: string[] = [];
+const returned: string[] = [];
 const customer = async (over = {}) => {
     const id = await makeCustomer(over);
     customers.push(id);
@@ -35,7 +37,10 @@ beforeAll(async () => {
     profileId = await makeProfile("Customer Pay");
     account = await makeAccount("Customer pay A");
 });
-afterAll(() => cleanCustomers({ customers, accounts: [account], profiles: [profileId] }));
+afterAll(async () => {
+    await cleanReturnedSales(returned);
+    await cleanCustomers({ customers, accounts: [account], profiles: [profileId] });
+});
 
 const receive = (id: string, amount: number, over: Record<string, unknown> = {}) =>
     CustomerPaymentService.receive(id, {
@@ -104,6 +109,38 @@ describe("receive", () => {
         const older = await birdSale(id, 300, 2);
         await receive(id, 400);
         expect([await due("BIRD_SALE", older), await due("SALE", newer)]).toEqual([0, 200]);
+    });
+    test("a returned sale's bill is what's left of it: net total, and a payment takes only that", async () => {
+        const id = await customer();
+        // 900 with a bag (180) back, 500 paid: 220 left.
+        const sold = await makeReturnedSale({
+            actor: profileId,
+            account,
+            date: at(10),
+            paid: 500,
+            customer_id: id,
+        });
+        returned.push(sold);
+        expect(await CustomerPaymentService.dues(id)).toMatchObject({
+            advance: "0.00",
+            bills: [{ id: sold, ref_type: "SALE", total: "720.00", due: "220.00" }],
+        });
+        const p = await receive(id, 300);
+        expect(p!.payments.map((x) => [x.ref_type, x.ref_id, Number(x.amount)]).sort()).toEqual([
+            ["CUSTOMER_ADVANCE", id, 80],
+            ["SALE", sold, 220],
+        ]);
+        // Paid in full, then refunded what came back: nothing left to pay.
+        const settled = await customer();
+        returned.push(
+            await makeReturnedSale({
+                actor: profileId,
+                account,
+                date: at(10),
+                customer_id: settled,
+            }),
+        );
+        expect((await CustomerPaymentService.dues(settled)).bills).toEqual([]);
     });
     test("over the dues is an advance, and the advance pays a new sale without cash", async () => {
         const { id } = await setup();

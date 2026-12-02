@@ -30,7 +30,7 @@ type Tx = Prisma.TransactionClient;
 type BillType = "SALE" | "BIRD_SALE";
 const D = (v: Prisma.Decimal | number | null | undefined) => new Prisma.Decimal(v ?? 0);
 
-const lockCustomer = (tx: Tx, customer_id: string) =>
+export const lockCustomer = (tx: Tx, customer_id: string) =>
     tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${"customer:" + customer_id}, 0))`;
 
 /** Received ahead and not used yet, less what the farm gave back. */
@@ -52,7 +52,13 @@ async function openBills(tx: Tx, customer_id: string) {
     const [sales, birdSales] = await Promise.all([
         tx.sale.findMany({
             where,
-            select: { id: true, sale_date: true, created_at: true, total: true },
+            select: {
+                id: true,
+                sale_date: true,
+                created_at: true,
+                total: true,
+                returned_total: true,
+            },
         }),
         tx.birdSale.findMany({
             where,
@@ -75,7 +81,8 @@ async function openBills(tx: Tx, customer_id: string) {
             ref_type: "SALE" as BillType,
             sale_date: s.sale_date,
             created_at: s.created_at,
-            total: s.total,
+            // What's left of the sale after its returns, so the bill's total and due agree.
+            total: s.total.minus(s.returned_total),
             due: sm.get(s.id)!.due,
         })),
         ...birdSales.map((s) => ({
@@ -413,12 +420,28 @@ export const CustomerPaymentService = {
                 include: { payments: true },
             });
             if (!group) throw AppError.notFound("Customer payment");
+            if (await tx.saleReturn.findUnique({ where: { advance_payment_id: payment_id } }))
+                throw AppError.conflict(
+                    "This advance came from a return; give it back with Refund instead",
+                );
             await lockBills(
                 tx,
                 group.payments
                     .filter((p) => p.ref_type === "SALE" || p.ref_type === "BIRD_SALE")
                     .map((p) => p.ref_id),
             );
+            // A sale return may already have given some of this back (SALE_REFUND): taking the receipt out would
+            // leave that sale paid less than nothing.
+            const fromSale = new Map<string, Prisma.Decimal>();
+            for (const p of group.payments)
+                if (p.ref_type === "SALE")
+                    fromSale.set(p.ref_id, (fromSale.get(p.ref_id) ?? D(0)).plus(p.amount));
+            const paid = await saleMoney(tx, [...fromSale.keys()]);
+            for (const [sale_id, amount] of fromSale)
+                if (paid.get(sale_id)!.paid.minus(amount).isNegative())
+                    throw AppError.conflict(
+                        "Some of this money was already given back on a sale return, so this payment can't be removed",
+                    );
             const advance = group.payments
                 .filter((p) => p.ref_type === "CUSTOMER_ADVANCE" && p.direction === "INCOMING")
                 .reduce((s, p) => s.plus(p.amount), D(0));

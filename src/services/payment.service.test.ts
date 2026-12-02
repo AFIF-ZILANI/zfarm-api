@@ -3,7 +3,8 @@ import prisma from "@lib/db";
 import { PaymentService } from "./payment.service";
 import { PaymentInstrumentService } from "./payment-instrument.service";
 import { AppError } from "@lib/app-error";
-import { houseNumber, sharedWarehouseId } from "@lib/test-fixtures";
+import { houseNumber, purgeAuditLog, sharedWarehouseId } from "@lib/test-fixtures";
+import { cleanReturnedSales, makeReturnedSale } from "@lib/returned-sale-fixture";
 
 let fromInstrumentId: string;
 let toInstrumentId: string;
@@ -19,6 +20,7 @@ let birdSaleId: string;
 const createdPaymentIds: string[] = [];
 const createdInstrumentIds: string[] = [];
 const createdSaleIds: string[] = [];
+const returnedSaleIds: string[] = [];
 
 describe("PaymentService", () => {
     beforeAll(async () => {
@@ -108,6 +110,7 @@ describe("PaymentService", () => {
     });
 
     afterAll(async () => {
+        await cleanReturnedSales(returnedSaleIds);
         // Delete by instrument, not by tracked id: a test that creates a payment
         // it didn't expect to succeed would otherwise leave an untracked row that
         // blocks the instrument delete and aborts the rest of this teardown,
@@ -128,6 +131,7 @@ describe("PaymentService", () => {
         await prisma.houses.deleteMany({ where: { id: houseId } });
         await prisma.purchase.deleteMany({ where: { id: purchaseId } });
         await prisma.sale.deleteMany({ where: { id: { in: createdSaleIds } } });
+        await purgeAuditLog({ where: { changed_by_id: profileId } });
         await prisma.profiles.deleteMany({ where: { id: profileId } });
     });
 
@@ -357,6 +361,31 @@ describe("PaymentService", () => {
 
         const rows = await PaymentService.paidByRef("SALE");
         expect(rows.find((r) => r.ref_id === id)?.total_paid).toBe("30");
+    });
+
+    test("a sale paid 900 with 180 returned and refunded: paid reads 720, nothing more can be paid on it", async () => {
+        const id = await makeReturnedSale({
+            actor: profileId,
+            account: toInstrumentId,
+            date: new Date(Date.now() - 400 * 86_400_000),
+        });
+        returnedSaleIds.push(id);
+
+        expect(
+            (await PaymentService.paidByRef("SALE")).find((r) => r.ref_id === id)?.total_paid,
+        ).toBe("720");
+        const { total_paid } = await PaymentService.getTotalPaidForRef("SALE", id);
+        expect(total_paid.toFixed(2)).toBe("720.00");
+        expect((await PaymentService.outstandingForRef("SALE", id)).toFixed(2)).toBe("0.00");
+        await expect(
+            PaymentService.create({
+                amount: 1,
+                payment_date: new Date(),
+                ref_type: "SALE",
+                ref_id: id,
+                to_instrument_id: toInstrumentId,
+            }),
+        ).rejects.toMatchObject({ status: 400 });
     });
 
     describe("client_key", () => {

@@ -39,13 +39,26 @@ export type ScanSaleDetail = ScanSale & {
 const saleSelect = {
     id: true,
     kind: true,
+    status: true,
     sale_date: true,
     customer: { select: { profile: { select: { name: true } } } },
     items: {
-        select: { id: true, item_id: true, quantity: true, item: { select: { name: true } } },
+        select: {
+            id: true,
+            item_id: true,
+            quantity: true,
+            returned_quantity: true,
+            item: { select: { name: true } },
+        },
     },
 } satisfies Prisma.SaleSelect;
 type SelectedSale = Prisma.SaleGetPayload<{ select: typeof saleSelect }>;
+
+/** Packs still to go out on a line: what was sold less what came back on returns (scanned or not). */
+const toScan = (l: { quantity: Prisma.Decimal; returned_quantity: Prisma.Decimal }) =>
+    l.quantity.minus(l.returned_quantity).toNumber();
+
+const cancelled = () => AppError.conflict("This sale was cancelled");
 
 /** The status words a refused scan shows, for statuses with no message of their own. */
 const statusWords = (status: string) => status.toLowerCase().replace("_", " ");
@@ -73,7 +86,7 @@ async function withCounts(sales: SelectedSale[]) {
             lines: s.items.map((l) => ({
                 id: l.id,
                 item_name: l.item.name,
-                quantity: l.quantity.toNumber(),
+                quantity: toScan(l),
                 scanned: scanned.get(l.id) ?? 0,
             })),
         }),
@@ -88,6 +101,7 @@ export const SaleScanService = {
             const sale = await tx.sale.findUnique({ where: { id: sale_id }, select: saleSelect });
             if (!sale) throw AppError.notFound("Sale");
             if (sale.kind !== "CODED") throw AppError.conflict("This sale isn't for QR items");
+            if (sale.status === "CANCELLED") throw cancelled();
 
             const exists = await tx.stockUnit.findUnique({
                 where: { id: stock_unit_id },
@@ -107,10 +121,8 @@ export const SaleScanService = {
                     line_id: line.id,
                     item_name: line.item.name,
                     scanned: scanned.get(line.id) ?? 0,
-                    quantity: line.quantity.toNumber(),
-                    sale_done: sale.items.every(
-                        (l) => (scanned.get(l.id) ?? 0) >= l.quantity.toNumber(),
-                    ),
+                    quantity: toScan(line),
+                    sale_done: sale.items.every((l) => (scanned.get(l.id) ?? 0) >= toScan(l)),
                 };
             };
 
@@ -126,29 +138,36 @@ export const SaleScanService = {
             if (isNonDepleting(lot.item.category))
                 throw AppError.conflict("Equipment can't be sold yet");
 
-            const lines = sale.items.filter((l) => l.item_id === lot.item_id);
+            const ofItem = () => sale.items.filter((l) => l.item_id === lot.item_id);
             const itemName = (
                 await tx.item.findUniqueOrThrow({
                     where: { id: lot.item_id },
                     select: { name: true },
                 })
             ).name;
-            if (!lines.length) throw AppError.conflict(`${itemName} isn't on this sale`);
-            // One lock per line so two scans can't both take its last slot.
-            for (const l of lines)
-                await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${l.id}, 0))`;
+            if (!ofItem().length) throw AppError.conflict(`${itemName} isn't on this sale`);
+            // One lock per line so two scans can't both take its last slot -- in id order, like a return's, so
+            // the two can't deadlock.
+            const lineIds = ofItem().map((l) => l.id);
+            for (const id of lineIds.sort())
+                await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${id}, 0))`;
+            // A return or cancel may have committed while this waited: count against the sale as it is now.
+            const live = await tx.sale.findUniqueOrThrow({
+                where: { id: sale_id },
+                select: saleSelect,
+            });
+            if (live.status === "CANCELLED") throw cancelled();
+            sale.items = live.items;
+            const lines = ofItem();
             let line: (typeof lines)[number] | undefined;
             for (const l of lines) {
-                if (
-                    (await tx.stockUnit.count({ where: { sale_item_id: l.id } })) <
-                    l.quantity.toNumber()
-                ) {
+                if ((await tx.stockUnit.count({ where: { sale_item_id: l.id } })) < toScan(l)) {
                     line = l;
                     break;
                 }
             }
             if (!line) {
-                const wanted = lines.reduce((sum, l) => sum + l.quantity.toNumber(), 0);
+                const wanted = lines.reduce((sum, l) => sum + toScan(l), 0);
                 throw AppError.conflict(`All ${wanted} ${itemName} packs are already scanned`);
             }
 
@@ -194,7 +213,7 @@ export const SaleScanService = {
         // ponytail: reads every QR sale and filters in memory. Fine while QR sales number in the hundreds; add a
         // stored scanned count or a SQL HAVING if this list ever slows down.
         const sales = await prisma.sale.findMany({
-            where: { kind: "CODED" },
+            where: { kind: "CODED", status: { not: "CANCELLED" } },
             select: saleSelect,
             orderBy: { sale_date: "asc" },
         });

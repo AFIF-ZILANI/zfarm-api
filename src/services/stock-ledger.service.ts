@@ -15,7 +15,8 @@ type LedgerEntryInput = {
         | "SALE"
         | "WASTAGE"
         | "EXPIRED"
-        | "ADJUSTMENT";
+        | "ADJUSTMENT"
+        | "SALE_RETURN";
     ref_type: "PURCHASE" | "CONSUMPTION" | "SALE" | "ADJUSTMENT" | "TRANSFER";
     ref_id: string;
     unit_cost?: Prisma.Decimal | number;

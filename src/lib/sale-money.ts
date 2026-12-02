@@ -6,30 +6,49 @@ type Money = Map<string, { paid: Prisma.Decimal; due: Prisma.Decimal }>;
 /**
  * What a sale or bird sale has really been paid and still owes. The row's own paid_amount / due_amount are
  * a create-time snapshot (see lib/paid-at-create.ts): new rows store paid_amount 0 and the money paid, at
- * create or later, lives in Payment rows. Rows from before that may still carry a stored paid_amount. So
- * paid = stored paid_amount + every payment on the sale, due = stored due_amount - every payment. Every
- * reader goes through here -- clients must never re-derive it.
+ * create or later, lives in Payment rows. Rows from before that may still carry a stored paid_amount, already
+ * netted off due_amount. A sale also loses what returns credited (returned_total) and gets back what a return
+ * gave back (SALE_REFUND, money out). So:
+ *   sale:      paid = paid_amount + Σ SALE − Σ SALE_REFUND,  due = due_amount − returned_total − (Σ SALE − Σ SALE_REFUND)
+ *   bird sale: paid = paid_amount + Σ BIRD_SALE,             due = due_amount − Σ BIRD_SALE
+ * Every reader goes through here -- clients must never re-derive it.
  */
 async function money(db: Db, ref_type: "SALE" | "BIRD_SALE", ids: string[]): Promise<Money> {
     const where = { id: { in: ids } };
-    const select = { id: true, paid_amount: true, due_amount: true } as const;
+    const zero = new Prisma.Decimal(0);
     const [owed, payments] = await Promise.all([
         ref_type === "SALE"
-            ? db.sale.findMany({ where, select })
-            : db.birdSale.findMany({ where, select }),
+            ? db.sale.findMany({
+                  where,
+                  select: { id: true, paid_amount: true, due_amount: true, returned_total: true },
+              })
+            : db.birdSale
+                  .findMany({ where, select: { id: true, paid_amount: true, due_amount: true } })
+                  .then((rows) => rows.map((r) => ({ ...r, returned_total: zero }))),
         db.payment.groupBy({
-            by: ["ref_id"],
-            where: { ref_type, ref_id: { in: ids } },
+            by: ["ref_id", "ref_type"],
+            where: {
+                ref_type: { in: ref_type === "SALE" ? ["SALE", "SALE_REFUND"] : [ref_type] },
+                ref_id: { in: ids },
+            },
             _sum: { amount: true },
         }),
     ]);
-    const paidBy = new Map(payments.map((p) => [p.ref_id, p._sum.amount]));
+    const net = new Map<string, Prisma.Decimal>();
+    for (const p of payments) {
+        const amount = p._sum.amount ?? zero;
+        const signed = p.ref_type === "SALE_REFUND" ? amount.negated() : amount;
+        net.set(p.ref_id, (net.get(p.ref_id) ?? zero).plus(signed));
+    }
     return new Map(
         owed.map((row) => {
-            const payments = paidBy.get(row.id) ?? new Prisma.Decimal(0);
+            const payments = net.get(row.id) ?? zero;
             return [
                 row.id,
-                { paid: row.paid_amount.plus(payments), due: row.due_amount.minus(payments) },
+                {
+                    paid: row.paid_amount.plus(payments),
+                    due: row.due_amount.minus(row.returned_total).minus(payments),
+                },
             ];
         }),
     );

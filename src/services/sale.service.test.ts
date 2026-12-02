@@ -9,6 +9,7 @@ import {
     purgeAuditLog,
 } from "@lib/test-fixtures";
 import { PaymentService } from "./payment.service";
+import { cleanReturnedSales, makeReturnedSale } from "@lib/returned-sale-fixture";
 import { getItemLocationBalance } from "@lib/stock-balance";
 import { SaleScanService } from "./sale-scan.service";
 import { createLookupService } from "@lib/lookup-factory";
@@ -20,6 +21,7 @@ let warehouseId: string;
 let profileId: string;
 const createdSaleIds: string[] = [];
 const createdItemIds: string[] = [];
+const returnedSaleIds: string[] = [];
 
 describe("SaleService", () => {
     beforeAll(async () => {
@@ -45,6 +47,7 @@ describe("SaleService", () => {
     });
 
     afterAll(async () => {
+        await cleanReturnedSales(returnedSaleIds);
         await prisma.saleItem.deleteMany({ where: { sale_id: { in: createdSaleIds } } });
         await prisma.payment.deleteMany({ where: { ref_id: { in: createdSaleIds } } });
         await prisma.sale.deleteMany({ where: { id: { in: createdSaleIds } } });
@@ -178,6 +181,44 @@ describe("SaleService", () => {
             2,
         );
         expect(parseFloat(after.total_due) - parseFloat(before.total_due)).toBeCloseTo(80, 2);
+    });
+
+    test("summary: returns and refunds come off revenue, dues and profit", async () => {
+        const account = await sharedInstrumentId();
+        const day = new Date(Date.UTC(2006, 4, 1));
+        const range = { date_from: day, date_to: new Date(Date.UTC(2006, 4, 2)) };
+        const before = await SaleService.summary({});
+        // 900 paid in full, one bag (180) back and refunded; it cost 500, a fifth of that goes back with the bag.
+        const refunded = await makeReturnedSale({
+            actor: profileId,
+            account,
+            date: day,
+            cost: 500,
+        });
+        // 900 owed in full, one bag back: the credit comes off what's still owed.
+        const owing = await makeReturnedSale({
+            actor: profileId,
+            account,
+            date: day,
+            paid: 0,
+            cost: 500,
+        });
+        returnedSaleIds.push(refunded, owing);
+
+        // Filtered (a range reads sale ids into the payment sum) ...
+        const s = await SaleService.summary(range);
+        expect(s.count).toBe(2);
+        expect(s.total_revenue).toBe("1440");
+        expect(s.total_due).toBe("720");
+        expect(s.cost_known).toBe("800.00");
+        expect(s.gross_profit).toBe("640.00");
+        // ... and unfiltered (every payment counts).
+        const after = await SaleService.summary({});
+        expect(parseFloat(after.total_revenue) - parseFloat(before.total_revenue)).toBeCloseTo(
+            1440,
+            2,
+        );
+        expect(parseFloat(after.total_due) - parseFloat(before.total_due)).toBeCloseTo(720, 2);
     });
 
     test("list and detail rows carry the true paid and due, payments made later included", async () => {

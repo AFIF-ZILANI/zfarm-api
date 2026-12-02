@@ -2,6 +2,7 @@ import { describe, test, expect, beforeAll, afterAll } from "bun:test";
 import prisma from "@lib/db";
 import { SaleService } from "./sale.service";
 import { SaleScanService } from "./sale-scan.service";
+import { SaleReturnService } from "./sale-return.service";
 import { sharedWarehouseId, purgeAuditLog } from "@lib/test-fixtures";
 
 describe("SaleScanService", () => {
@@ -12,12 +13,13 @@ describe("SaleScanService", () => {
     let y: { id: string; name: string };
     let plain: string;
     // saleA: X x 2, saleB: X x 1 (stays waiting), saleC: X x 1 (the race), stockSale: not QR
-    const sale: Record<"a" | "b" | "c" | "d" | "e" | "stock", string> = {
+    const sale: Record<"a" | "b" | "c" | "d" | "e" | "f" | "stock", string> = {
         a: "",
         b: "",
         c: "",
         d: "",
         e: "",
+        f: "",
         stock: "",
     };
     let lot1: string[]; // three sealed X bottles, 100 each (lot of 300 in 3)
@@ -132,6 +134,10 @@ describe("SaleScanService", () => {
         await prisma.stockUnit.deleteMany({
             where: { purchase_item: { purchase_id: purchaseId } },
         });
+        await prisma.saleReturnItem.deleteMany({
+            where: { sale_return: { sale_id: { in: saleIds } } },
+        });
+        await prisma.saleReturn.deleteMany({ where: { sale_id: { in: saleIds } } });
         await prisma.saleItem.deleteMany({ where: { sale_id: { in: saleIds } } });
         await prisma.sale.deleteMany({ where: { id: { in: saleIds } } });
         await prisma.purchaseItem.deleteMany({ where: { purchase_id: purchaseId } });
@@ -285,5 +291,31 @@ describe("SaleScanService", () => {
         for (const id of bound) await SaleScanService.scan(saleId, id, actor);
         const line = await prisma.saleItem.findFirstOrThrow({ where: { sale_id: saleId } });
         expect(line.cost_total?.toFixed(2)).toBe("200.00");
+    });
+    test("a cancelled sale: scans refused, off the waiting list, nothing left to scan", async () => {
+        const [first, second] = (await lotOf(x.id, 2)) as [string, string];
+        sale.f = await codedSale(3);
+        await SaleScanService.scan(sale.f, first, actor);
+        expect((await SaleScanService.waiting()).map((s) => s.id)).toContain(sale.f);
+
+        await SaleReturnService.cancel(
+            sale.f,
+            { reason: "Changed their mind", return_date: new Date() },
+            actor,
+        );
+        expect((await SaleScanService.waiting()).map((s) => s.id)).not.toContain(sale.f);
+        // A fresh pack, and the one that was scanned before the cancel, both refused.
+        for (const unit of [second, first]) {
+            const attempt = SaleScanService.scan(sale.f, unit, actor);
+            await expect(attempt).rejects.toMatchObject({ status: 409 });
+            await expect(attempt).rejects.toThrow("This sale was cancelled");
+        }
+        expect((await prisma.stockUnit.findUniqueOrThrow({ where: { id: second } })).status).toBe(
+            "BOUND",
+        );
+        // The phone can still open it: every line reads 0 of 0, with no bottles out.
+        const detail = await SaleScanService.get(sale.f);
+        expect(detail.lines.map((l) => [l.scanned, l.quantity])).toEqual([[0, 0]]);
+        expect(detail.bottles).toEqual([]);
     });
 });

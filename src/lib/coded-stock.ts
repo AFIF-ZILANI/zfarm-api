@@ -16,7 +16,8 @@ export async function codedRemaining(
     unit_id: string,
     lot: { id: string; base_quantity: Prisma.Decimal; unit_count: number | null },
 ): Promise<{ unit: Prisma.Decimal | null; lot: Prisma.Decimal }> {
-    const [lotDrawn, unitDrawn, disposed] = await Promise.all([
+    const unitIds = await lotUnitIds(tx, lot.id);
+    const [lotDrawn, unitDrawn, disposed, returned] = await Promise.all([
         tx.consumption.aggregate({
             where: { stock_unit: { purchase_item_id: lot.id } },
             _sum: { base_quantity: true },
@@ -34,15 +35,21 @@ export async function codedRemaining(
                     { reason: "WASTAGE", ref_type: "ADJUSTMENT" },
                     { reason: "SALE", ref_type: "SALE" },
                 ],
-                ref_id: { in: await lotUnitIds(tx, lot.id) },
+                ref_id: { in: unitIds },
             },
+            _sum: { quantity: true },
+        }),
+        // A sold bottle brought back on a sale return is in the lot again.
+        tx.stockLedger.aggregate({
+            where: { reason: "SALE_RETURN", ref_type: "SALE", ref_id: { in: unitIds } },
             _sum: { quantity: true },
         }),
     ]);
     const zero = new Prisma.Decimal(0);
     const lotLeft = lot.base_quantity
         .minus(lotDrawn._sum.base_quantity ?? zero)
-        .minus(disposed._sum.quantity ?? zero);
+        .minus(disposed._sum.quantity ?? zero)
+        .plus(returned._sum.quantity ?? zero);
     const unitLeft =
         lot.unit_count && lot.unit_count > 0
             ? lot.base_quantity

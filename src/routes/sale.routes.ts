@@ -7,6 +7,7 @@ import {
     salesSummaryQuerySchema,
     sellableQuerySchema,
 } from "@validators/sale.validator";
+import { cancelSaleSchema, createSaleReturnSchema } from "@validators/sale-return.validator";
 
 export const saleRoutes = new Hono();
 
@@ -24,3 +25,9 @@ saleRoutes.get(
 );
 saleRoutes.get("/:id", SaleController.getById);
 saleRoutes.post("/", zValidatorRfc7807("json", createSaleSchema), SaleController.create);
+saleRoutes.post(
+    "/:id/returns",
+    zValidatorRfc7807("json", createSaleReturnSchema),
+    SaleController.createReturn,
+);
+saleRoutes.post("/:id/cancel", zValidatorRfc7807("json", cancelSaleSchema), SaleController.cancel);

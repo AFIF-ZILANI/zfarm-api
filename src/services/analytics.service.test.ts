@@ -7,7 +7,18 @@ import { AnalyticsService, kgPerBaseUnit } from "./analytics.service";
 import { Prisma } from "../../prisma/generated/prisma/client";
 import { AppError } from "@lib/app-error";
 import { farmDay } from "@lib/farm-day";
-import { houseNumber, sharedWarehouseId, purgeAuditLog } from "@lib/test-fixtures";
+import {
+    houseNumber,
+    sharedInstrumentId,
+    sharedWarehouseId,
+    purgeAuditLog,
+} from "@lib/test-fixtures";
+import {
+    cleanReturnedSales,
+    makeOwingAfterRefund,
+    makeReturnedSale,
+} from "@lib/returned-sale-fixture";
+import { cleanCustomers, makeCustomer } from "@lib/customer-test-fixtures";
 
 let houseId: string;
 let profileId: string;
@@ -439,6 +450,117 @@ describe("AnalyticsService", () => {
             await prisma.saleItem.deleteMany({ where: { sale_id: wasteSale.id } });
             await prisma.sale.delete({ where: { id: wasteSale.id } });
             await prisma.item.delete({ where: { id: wasteItem.id } });
+        }
+    });
+
+    test("revenue, dues, product lines and debtors net out returns and refunds", async () => {
+        const account = await sharedInstrumentId();
+        const customer = await makeCustomer();
+        const thisMonth = new Date().toISOString().slice(0, 7);
+        const snap = async () => {
+            const [dash, months, lines] = await Promise.all([
+                AnalyticsService.financialDashboard({}),
+                AnalyticsService.revenueVsExpenses(1),
+                AnalyticsService.salesByProductLine(30),
+            ]);
+            return {
+                revenue: dash.revenue.toNumber(),
+                receivables: dash.outstanding_receivables.toNumber(),
+                month: parseFloat(months.find((r) => r.month === thisMonth)!.revenue),
+                line: parseFloat(lines.find((r) => r.category === "OTHER")?.revenue ?? "0"),
+            };
+        };
+        const before = await snap();
+        const ids: string[] = [];
+        try {
+            // Both 900 with a bag (180) back. A was paid in full and refunded; B (a customer's) paid 500, so the credit
+            // comes off the 400 still owed and leaves 220.
+            ids.push(
+                await makeReturnedSale({ actor: profileId, account, date: new Date() }),
+                await makeReturnedSale({
+                    actor: profileId,
+                    account,
+                    date: new Date(),
+                    paid: 500,
+                    customer_id: customer,
+                }),
+            );
+            const after = await snap();
+            expect(after.revenue - before.revenue).toBeCloseTo(1440, 2);
+            expect(after.receivables - before.receivables).toBeCloseTo(220, 2);
+            expect(after.month - before.month).toBeCloseTo(1440, 2);
+            expect(after.line - before.line).toBeCloseTo(1440, 2);
+            const debtors = await AnalyticsService.topOutstandingCustomers(100_000);
+            expect(debtors.find((d) => d.customer_id === customer)?.due).toBe("220");
+        } finally {
+            await cleanReturnedSales(ids);
+            await cleanCustomers({ customers: [customer], accounts: [], profiles: [] });
+        }
+    });
+
+    test("top debtors: money given back on a sale that still owes is owed again", async () => {
+        const customer = await makeCustomer();
+        const ids: string[] = [];
+        try {
+            // 900, 500 paid, 540 back (140 refunded), a 200 receipt removed: 900 - 540 - (300 - 140) = 200 owed.
+            // Without the refund it would read 60.
+            ids.push(
+                await makeOwingAfterRefund({
+                    actor: profileId,
+                    account: await sharedInstrumentId(),
+                    date: new Date(),
+                    customer_id: customer,
+                }),
+            );
+            const debtors = await AnalyticsService.topOutstandingCustomers(100_000);
+            expect(debtors.find((d) => d.customer_id === customer)?.due).toBe("200");
+        } finally {
+            await cleanReturnedSales(ids);
+            await cleanCustomers({ customers: [customer], accounts: [], profiles: [] });
+        }
+    });
+
+    test("salesByProductLine keeps what stayed sold of a line to the paisa: 1 of 3 units back on a 100 line is 66.67", async () => {
+        // A category of its own, so the row is this line alone.
+        const category = await prisma.itemCategory.create({
+            data: { code: `TEST_${crypto.randomUUID()}`, label: "Product line fixture" },
+        });
+        const item = await prisma.item.create({
+            data: {
+                name: `Line ${crypto.randomUUID()}`,
+                normalized_key: `line-${crypto.randomUUID()}`,
+                category: category.code,
+                unit: "BAG",
+            },
+        });
+        const sale = await prisma.sale.create({
+            data: {
+                sale_date: new Date(),
+                total: 100,
+                paid_amount: 0,
+                due_amount: 100,
+                recorded_by_id: profileId,
+            },
+        });
+        await prisma.saleItem.create({
+            data: {
+                sale_id: sale.id,
+                item_id: item.id,
+                quantity: 3,
+                returned_quantity: 1,
+                unit: "BAG",
+                unit_price: 33.33,
+                total_price: 100,
+            },
+        });
+        try {
+            const rows = await AnalyticsService.salesByProductLine(30);
+            expect(rows.find((r) => r.category === category.code)?.revenue).toBe("66.67");
+        } finally {
+            await prisma.saleItem.deleteMany({ where: { sale_id: sale.id } });
+            await prisma.sale.delete({ where: { id: sale.id } });
+            await prisma.item.delete({ where: { id: item.id } });
+            await prisma.itemCategory.delete({ where: { id: category.id } });
         }
     });
 

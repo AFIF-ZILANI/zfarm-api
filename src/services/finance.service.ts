@@ -8,7 +8,7 @@ import { NEVER_OWED_EXPENSE_CATEGORIES } from "@lib/paid-at-create";
 /**
  * The farm's money, for the Finance overview. Profit counts what was *used*, not what was bought, the same
  * rules as the batch P&L, so the two pages agree:
- *   revenue = sales + bird sales, net of discounts
+ *   revenue = sales + bird sales, net of discounts and of what returns took back off a sale
  *   costs   = chicks bought onto a batch + stock consumed (avg purchase cost; equipment excluded, it reaches
  *             a batch through depreciation) + every expense (salaries included) + depreciation + stock
  *             written off (wastage / expired / disposed) + the purchase cost of stock sold on regular sales
@@ -50,12 +50,14 @@ async function revenueIn({ from, to }: Range) {
         }),
         prisma.sale.aggregate({
             where: { sale_date: { gte: from, lt: to } },
-            _sum: { total: true },
+            _sum: { total: true, returned_total: true },
         }),
     ]);
+    // A return counts against the sale's own period, even one dated later: the sale it undoes is that period's.
     return D(bird._sum.total_amount)
         .minus(D(bird._sum.discount_amount))
-        .plus(D(regular._sum.total));
+        .plus(D(regular._sum.total))
+        .minus(D(regular._sum.returned_total));
 }
 
 async function costsIn(
@@ -168,12 +170,13 @@ async function supplierMoneyAt(at: Date) {
 }
 
 /** The customer side of supplierMoneyAt: money received before `at`, split into what settled a sale or old
- * balance that already existed, and what was then an advance (net of what was given back). */
+ * balance that already existed, and what was then an advance (net of what was given back). A sale return's
+ * refund (SALE_REFUND, money out against the sale) takes what the sale was paid back off. */
 async function customerMoneyAt(at: Date) {
     const before = at.toISOString().replace("Z", "");
     const [row] = await prisma.$queryRaw<{ settled: Prisma.Decimal; advances: Prisma.Decimal }[]>`
         SELECT
-            COALESCE(SUM(p.amount) FILTER (
+            COALESCE(SUM(CASE WHEN p.ref_type = 'SALE_REFUND' THEN -p.amount ELSE p.amount END) FILTER (
                 WHERE s.sale_date < ${before}::timestamp
                    OR bs.sale_date < ${before}::timestamp
                    OR c.opening_date < ${before}::timestamp
@@ -185,10 +188,10 @@ async function customerMoneyAt(at: Date) {
                    OR c.opening_date >= ${before}::timestamp
             ), 0) AS advances
         FROM "Payment" p
-        LEFT JOIN "Sale" s ON p.ref_type = 'SALE' AND s.id = p.ref_id
+        LEFT JOIN "Sale" s ON p.ref_type IN ('SALE', 'SALE_REFUND') AND s.id = p.ref_id
         LEFT JOIN "BirdSale" bs ON p.ref_type = 'BIRD_SALE' AND bs.id = p.ref_id
         LEFT JOIN "Customers" c ON p.ref_type = 'CUSTOMER_OPENING' AND c.id = p.ref_id
-        WHERE p.ref_type IN ('SALE', 'BIRD_SALE', 'CUSTOMER_OPENING', 'CUSTOMER_ADVANCE')
+        WHERE p.ref_type IN ('SALE', 'SALE_REFUND', 'BIRD_SALE', 'CUSTOMER_OPENING', 'CUSTOMER_ADVANCE')
           AND p.payment_date < ${before}::timestamp`;
     return row!;
 }
@@ -225,6 +228,7 @@ export async function balancesAt(at: Date) {
         customerOpenings,
         supplierMoney,
         customerMoney,
+        returned,
         loansTaken,
         loansRepaid,
         cashIn,
@@ -264,6 +268,11 @@ export async function balancesAt(at: Date) {
         }),
         supplierMoneyAt(at),
         customerMoneyAt(at),
+        // What returns took off sales by then. A return counts from its own date, but only on a sale that already existed.
+        prisma.saleReturn.aggregate({
+            where: { return_date: before, sale: { sale_date: before } },
+            _sum: { credit: true },
+        }),
         // A loan owes its total (principal + interest); installments are its OUTGOING payments.
         prisma.loan.aggregate({ where: { received_on: before }, _sum: { total_payable: true } }),
         prisma.payment.aggregate({
@@ -279,6 +288,7 @@ export async function balancesAt(at: Date) {
         reinvest_cash: cashIn("REINVEST"),
         reserve_cash: cashIn("RESERVE"),
         receivables: D(sales._sum.due_amount)
+            .minus(D(returned._sum.credit))
             .plus(D(birdSales._sum.due_amount))
             .plus(D(customerOpenings._sum.opening_due))
             .minus(D(customerMoney.settled)),
@@ -393,7 +403,13 @@ export const FinanceService = {
         const [sales, birdSales, purchases, expenses, paid, customers, suppliers, expenseLabels] =
             await Promise.all([
                 prisma.sale.findMany({
-                    select: { id: true, customer_id: true, sale_date: true, due_amount: true },
+                    select: {
+                        id: true,
+                        customer_id: true,
+                        sale_date: true,
+                        due_amount: true,
+                        returned_total: true,
+                    },
                 }),
                 prisma.birdSale.findMany({
                     select: { id: true, customer_id: true, sale_date: true, due_amount: true },
@@ -467,18 +483,31 @@ export const FinanceService = {
 
         const left = (ref_type: string, id: string, due: Prisma.Decimal) =>
             due.minus(paidBy.get(`${ref_type}:${id}`) ?? 0);
+        // A sale owes less what returns credited, and owes again what they gave back (lib/sale-money.ts).
+        const saleLeft = (s: (typeof sales)[number]) =>
+            left("SALE", s.id, s.due_amount.minus(s.returned_total)).plus(
+                paidBy.get(`SALE_REFUND:${s.id}`) ?? 0,
+            );
         return {
             receivables: tally([
                 ...[
-                    ...sales.map((s) => ({ ...s, ref: "SALE", date: s.sale_date })),
-                    ...birdSales.map((s) => ({ ...s, ref: "BIRD_SALE", date: s.sale_date })),
+                    ...sales.map((s) => ({
+                        customer_id: s.customer_id,
+                        date: s.sale_date,
+                        due: saleLeft(s),
+                    })),
+                    ...birdSales.map((s) => ({
+                        customer_id: s.customer_id,
+                        date: s.sale_date,
+                        due: left("BIRD_SALE", s.id, s.due_amount),
+                    })),
                 ].map((s) => ({
                     key: s.customer_id ?? "walk-in",
                     name: s.customer_id
                         ? (customerName.get(s.customer_id) ?? "Unknown customer")
                         : "Walk-in buyers",
                     date: s.date,
-                    due: left(s.ref, s.id, s.due_amount),
+                    due: s.due,
                 })),
                 ...customers
                     .filter((c) => c.opening_due.greaterThan(0))

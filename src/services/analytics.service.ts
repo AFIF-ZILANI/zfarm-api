@@ -120,7 +120,7 @@ export const AnalyticsService = {
         ] = await Promise.all([
             prisma.sale.aggregate({
                 where: { sale_date: { gte: monthStart, lt: monthEnd } },
-                _sum: { total: true },
+                _sum: { total: true, returned_total: true },
             }),
             prisma.birdSale.aggregate({
                 where: { sale_date: { gte: monthStart, lt: monthEnd } },
@@ -137,7 +137,7 @@ export const AnalyticsService = {
                 where: { category: { notIn: NEVER_OWED_EXPENSE_CATEGORIES } },
                 _sum: { amount: true },
             }),
-            prisma.sale.aggregate({ _sum: { due_amount: true } }),
+            prisma.sale.aggregate({ _sum: { due_amount: true, returned_total: true } }),
             prisma.birdSale.aggregate({ _sum: { due_amount: true } }),
             // due_amount is the create-time snapshot; what has been paid since lives in Payment.
             prisma.payment.groupBy({
@@ -147,6 +147,7 @@ export const AnalyticsService = {
                         in: [
                             "PURCHASE",
                             "SALE",
+                            "SALE_REFUND",
                             "BIRD_SALE",
                             "EXPENSE",
                             "SUPPLIER_OPENING",
@@ -164,16 +165,22 @@ export const AnalyticsService = {
         const paid = (t: string) =>
             paidByType.find((r) => r.ref_type === t)?._sum.amount ?? zeroDec;
 
-        const revenue = (saleRevenue._sum.total ?? new Prisma.Decimal(0)).plus(
-            (birdSaleRevenue._sum.total_amount ?? new Prisma.Decimal(0)).minus(
-                birdSaleRevenue._sum.discount_amount ?? new Prisma.Decimal(0),
-            ),
-        );
+        // A sale's revenue is its total less what returns took back.
+        const revenue = (saleRevenue._sum.total ?? zeroDec)
+            .minus(saleRevenue._sum.returned_total ?? zeroDec)
+            .plus(
+                (birdSaleRevenue._sum.total_amount ?? zeroDec).minus(
+                    birdSaleRevenue._sum.discount_amount ?? zeroDec,
+                ),
+            );
         const expenseTotal = expenses._sum.amount ?? new Prisma.Decimal(0);
         // Net of payments, the same identity SaleService.summary uses -- exact, because a payment
-        // that would overpay a record is refused.
+        // that would overpay a record is refused. A sale owes less what returns credited, and owes again
+        // what they gave back (SALE_REFUND).
         const outstandingReceivables = (salesDue._sum.due_amount ?? zeroDec)
+            .minus(salesDue._sum.returned_total ?? zeroDec)
             .minus(paid("SALE"))
+            .plus(paid("SALE_REFUND"))
             .plus((birdSalesDue._sum.due_amount ?? zeroDec).minus(paid("BIRD_SALE")))
             .plus((customerOpenings._sum.opening_due ?? zeroDec).minus(paid("CUSTOMER_OPENING"))); // raw Prisma.Decimal, not .toString()'d -- matches every sibling
 
@@ -388,7 +395,12 @@ export const AnalyticsService = {
         const [saleItems, birdSaleRevenue] = await Promise.all([
             prisma.saleItem.findMany({
                 where: { sale: { sale_date: window } },
-                select: { total_price: true, item: { select: { category: true } } },
+                select: {
+                    total_price: true,
+                    quantity: true,
+                    returned_quantity: true,
+                    item: { select: { category: true } },
+                },
             }),
             prisma.birdSale.aggregate({
                 where: { sale_date: window },
@@ -399,9 +411,14 @@ export const AnalyticsService = {
         const byCategory = new Map<string, Prisma.Decimal>();
         for (const row of saleItems) {
             const category = row.item.category;
+            // Only what stayed sold: the share of the line that came back is not revenue.
+            const kept = row.total_price
+                .times(row.quantity.minus(row.returned_quantity))
+                .dividedBy(row.quantity)
+                .toDecimalPlaces(2);
             byCategory.set(
                 category,
-                (byCategory.get(category) ?? new Prisma.Decimal(0)).plus(row.total_price),
+                (byCategory.get(category) ?? new Prisma.Decimal(0)).plus(kept),
             );
         }
         const birdRevenue = (birdSaleRevenue._sum.total_amount ?? new Prisma.Decimal(0)).minus(
@@ -462,15 +479,16 @@ export const AnalyticsService = {
         const [sales, birdSales, salePayments, birdSalePayments] = await Promise.all([
             prisma.sale.findMany({
                 where: { customer_id: { not: null }, due_amount: { gt: 0 } },
-                select: { id: true, customer_id: true, due_amount: true },
+                select: { id: true, customer_id: true, due_amount: true, returned_total: true },
             }),
             prisma.birdSale.findMany({
                 where: { customer_id: { not: null }, due_amount: { gt: 0 } },
                 select: { id: true, customer_id: true, due_amount: true },
             }),
+            // What a sale's returns gave back (SALE_REFUND) is owed again, so it nets against what was paid.
             prisma.payment.groupBy({
-                by: ["ref_id"],
-                where: { ref_type: "SALE" },
+                by: ["ref_id", "ref_type"],
+                where: { ref_type: { in: ["SALE", "SALE_REFUND"] } },
                 _sum: { amount: true },
             }),
             prisma.payment.groupBy({
@@ -480,14 +498,25 @@ export const AnalyticsService = {
             }),
         ]);
 
+        const zero = new Prisma.Decimal(0);
         const paid = new Map<string, Prisma.Decimal>();
-        for (const row of [...salePayments, ...birdSalePayments]) {
-            paid.set(row.ref_id, row._sum.amount ?? new Prisma.Decimal(0));
+        for (const row of salePayments) {
+            const amount = row._sum.amount ?? zero;
+            paid.set(
+                row.ref_id,
+                (paid.get(row.ref_id) ?? zero).plus(
+                    row.ref_type === "SALE_REFUND" ? amount.negated() : amount,
+                ),
+            );
         }
+        for (const row of birdSalePayments) paid.set(row.ref_id, row._sum.amount ?? zero);
 
         const dueByCustomer = new Map<string, Prisma.Decimal>();
-        for (const row of [...sales, ...birdSales]) {
-            const outstanding = row.due_amount.minus(paid.get(row.id) ?? new Prisma.Decimal(0));
+        for (const row of [
+            ...sales.map((s) => ({ ...s, due_amount: s.due_amount.minus(s.returned_total) })),
+            ...birdSales,
+        ]) {
+            const outstanding = row.due_amount.minus(paid.get(row.id) ?? zero);
             if (outstanding.lessThanOrEqualTo(0)) continue;
             const key = row.customer_id!;
             dueByCustomer.set(
@@ -606,7 +635,7 @@ export const AnalyticsService = {
         const [sales, birdSales, expenses] = await Promise.all([
             prisma.sale.findMany({
                 where: { sale_date: { gte: from, lt: to } },
-                select: { sale_date: true, total: true },
+                select: { sale_date: true, total: true, returned_total: true },
             }),
             prisma.birdSale.findMany({
                 where: { sale_date: { gte: from, lt: to } },
@@ -623,7 +652,7 @@ export const AnalyticsService = {
         const bucket = (d: Date) => byMonth.get(d.toISOString().slice(0, 7));
         for (const s of sales) {
             const m = bucket(s.sale_date);
-            if (m) m.revenue = m.revenue.plus(s.total);
+            if (m) m.revenue = m.revenue.plus(s.total).minus(s.returned_total);
         }
         for (const s of birdSales) {
             const m = bucket(s.sale_date);

@@ -124,7 +124,11 @@ async function statementFor(batchId: string, shared: SharedMonth[]) {
         prisma.itemCategory.findMany({ select: { code: true, label: true } }),
         prisma.expenseCategoryLookup.findMany({ select: { code: true, label: true } }),
         // Litter and other non-bird sales booked to this batch (often after the flock has gone).
-        prisma.sale.aggregate({ where: { batch_id: batchId }, _sum: { total: true } }),
+        // Less what returns took back; a cancelled sale is one returned in full, so it adds nothing.
+        prisma.sale.aggregate({
+            where: { batch_id: batchId },
+            _sum: { total: true, returned_total: true },
+        }),
         // What that stock cost. SUM skips null, so a line of unknown cost adds nothing rather than a false zero.
         prisma.saleItem.aggregate({
             where: { sale: { batch_id: batchId } },
@@ -195,7 +199,7 @@ async function statementFor(batchId: string, shared: SharedMonth[]) {
     const gross = sales.reduce((s, x) => s.plus(x.total_amount), D(0));
     const discounts = sales.reduce((s, x) => s.plus(x.discount_amount), D(0));
     const birdRevenue = gross.minus(discounts);
-    const other = D(otherSales._sum.total);
+    const other = D(otherSales._sum.total).minus(D(otherSales._sum.returned_total));
     const revenue = birdRevenue.plus(other);
     const soldCost = D(otherSalesCost._sum.cost_total);
     const contribution = revenue.minus(costs).minus(soldCost);
