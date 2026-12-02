@@ -4,6 +4,7 @@ import { customerBalance } from "@lib/sale-money";
 import { CustomerPaymentService } from "./customer-payment.service";
 import { CustomerStatementService } from "./customer-statement.service";
 import { PaymentService } from "./payment.service";
+import { getDayStartHour, setDayStartHour } from "@lib/farm-day";
 import {
     receiveInput,
     refundSchema,
@@ -70,7 +71,7 @@ describe("statement", () => {
         ]);
     });
 
-    test("a date range includes both ends; a bad date is a 400 from the route schema", async () => {
+    test("a date range includes both ends", async () => {
         const id = await customer();
         await makeSale(id, profileId, 50, at(5));
         await makeSale(id, profileId, 70, at(10));
@@ -79,6 +80,34 @@ describe("statement", () => {
         expect([s.brought_forward, s.closing, s.lines.length]).toEqual(["0.00", "120.00", 2]);
         const late = await statement(id, { from: "2012-11-11" });
         expect([late.brought_forward, late.closing]).toEqual(["120.00", "210.00"]);
+    });
+
+    test("an ingested bird sale at 04:30 Dhaka is filed under the Dhaka day, not the UTC one", async () => {
+        const hour = getDayStartHour();
+        setDayStartHour(0);
+        try {
+            const id = await customer();
+            // 2012-11-05T22:30Z is 04:30 on 11-06 in Dhaka.
+            const instant = new Date("2012-11-05T22:30:00Z");
+            const b = await makeBirdSale(id, profileId, 400, instant);
+            await PaymentService.create({
+                ref_type: "BIRD_SALE",
+                ref_id: b,
+                amount: 150,
+                payment_date: new Date("2012-11-05T22:45:00Z"),
+                to_instrument_id: account,
+            });
+            const s = await statement(id, { from: "2012-11-06" });
+            expect(s.brought_forward).toBe("0.00");
+            expect(s.lines.map((l) => [l.kind, l.date.toISOString().slice(0, 10)])).toEqual([
+                ["BIRD_SALE", "2012-11-06"],
+                ["PAYMENT", "2012-11-06"],
+            ]);
+            expect(s.lines[1]!.settled[0]!.label).toBe("Bird sale of 2012-11-06");
+            expect((await statement(id, { to: "2012-11-05" })).lines).toEqual([]);
+        } finally {
+            setDayStartHour(hour);
+        }
     });
 
     test("a legacy sale that stored what was paid shows it as a credit, and balances", async () => {

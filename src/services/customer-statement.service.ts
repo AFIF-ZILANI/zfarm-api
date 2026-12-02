@@ -1,5 +1,6 @@
 import prisma from "@lib/db";
 import { AppError } from "@lib/app-error";
+import { farmDay } from "@lib/farm-day";
 import { Prisma } from "../../prisma/generated/prisma/client";
 
 /**
@@ -37,8 +38,9 @@ export type StatementLine = {
 
 const D = (v: Prisma.Decimal | number | null | undefined) => new Prisma.Decimal(v ?? 0);
 const ORDER: StatementKind[] = ["OPENING", "SALE", "BIRD_SALE", "PAYMENT", "ADVANCE_REFUND"];
-/** The date shown everywhere (stored dates are UTC days). */
-const dayOf = (d: Date) => d.toISOString().slice(0, 10);
+/** The farm day a line belongs to. Date-only rows are midnight UTC and keep their own day; an instant (an
+ * ingested bird sale, a payment taken at 04:30 Dhaka) goes to the Dhaka farm day, not the UTC one. */
+const dayOf = (d: Date) => farmDay(d).toISOString().slice(0, 10);
 
 type Entry = Omit<StatementLine, "adds" | "paid" | "balance"> & {
     amount: Prisma.Decimal;
@@ -215,6 +217,8 @@ export const CustomerStatementService = {
             if (isPaid(e.kind)) received = received.plus(amount);
             lines.push({
                 ...e,
+                // The day it is filed under, so what is shown always agrees with from / to.
+                date: farmDay(e.date),
                 adds: isPaid(e.kind) ? null : amount.toFixed(2),
                 paid: isPaid(e.kind) ? amount.toFixed(2) : null,
                 balance: balance.toFixed(2),
