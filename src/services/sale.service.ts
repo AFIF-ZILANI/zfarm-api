@@ -13,6 +13,7 @@ import { StockLedgerService } from "@services/stock-ledger.service";
 import { isNonDepleting } from "@lib/coded-stock";
 import { computeDiscount } from "@lib/discount";
 import { saleMoney, moneyFields } from "@lib/sale-money";
+import { stockLineCost } from "@lib/sale-cost";
 import { soldBottles } from "@services/sale-scan.service";
 import type {
     CreateSaleInput,
@@ -165,7 +166,9 @@ export const SaleService = {
         // Unfiltered (the common Sales-page load): every SALE payment belongs to some sale, so
         // there is no need to ship every sale id into an IN list.
         const unfiltered = Object.keys(where).length === 0;
-        const [aggregate, ids] = await Promise.all([
+        // A sale is costed only when none of its lines has an unknown (null) cost.
+        const costed = { AND: [where, { items: { none: { cost_total: null } } }] };
+        const [aggregate, ids, costedSales, costedCost, unknown] = await Promise.all([
             prisma.sale.aggregate({
                 where,
                 _count: { _all: true },
@@ -174,6 +177,9 @@ export const SaleService = {
             // ponytail: for a filtered summary the id list feeds the payment aggregate so it nets
             // off only its own sales. Swap for a raw JOIN if a filter ever matches thousands.
             unfiltered ? [] : prisma.sale.findMany({ where, select: { id: true } }),
+            prisma.sale.aggregate({ where: costed, _sum: { total: true } }),
+            prisma.saleItem.aggregate({ where: { sale: costed }, _sum: { cost_total: true } }),
+            prisma.sale.count({ where: { AND: [where, { items: { some: { cost_total: null } } }] } }),
         ]);
         const paid = await prisma.payment.aggregate({
             where: {
@@ -189,6 +195,12 @@ export const SaleService = {
             count: aggregate._count._all,
             total_revenue: (aggregate._sum.total ?? new Prisma.Decimal(0)).toString(),
             total_due: due.toString(),
+            // Over the fully costed sales only: their revenue (net of discounts) less cost_known is gross_profit.
+            cost_known: (costedCost._sum.cost_total ?? new Prisma.Decimal(0)).toFixed(2),
+            gross_profit: (costedSales._sum.total ?? new Prisma.Decimal(0))
+                .minus(costedCost._sum.cost_total ?? 0)
+                .toFixed(2),
+            cost_unknown_count: unknown,
         };
     },
 
@@ -253,9 +265,11 @@ export const SaleService = {
     },
 
     /** Posts a StockLedger OUT per line from the chosen warehouse, in the sale's own transaction (STOCK sales
-     * only). Lines of the same item are checked together so two half-lines can't each pass and overdraw. */
+     * only). Lines of the same item are checked together so two half-lines can't each pass and overdraw.
+     * Returns each line's quantity in the item's base unit, in the order of `data.items`. */
     async deductStock(tx: Prisma.TransactionClient, sale_id: string, data: CreateSaleInput) {
         const needed = new Map<string, Prisma.Decimal>();
+        const lineBase: Prisma.Decimal[] = [];
         for (const line of data.items) {
             const base = await toBaseQuantity(
                 tx,
@@ -264,6 +278,7 @@ export const SaleService = {
                 line.quantity,
                 "SALE",
             );
+            lineBase.push(base);
             needed.set(
                 line.item_id,
                 (needed.get(line.item_id) ?? new Prisma.Decimal(0)).plus(base),
@@ -288,6 +303,7 @@ export const SaleService = {
                 location_id: warehouse_id,
             });
         }
+        return lineBase;
     },
 
     async create(data: CreateSaleInput) {
@@ -346,8 +362,19 @@ export const SaleService = {
                     },
                 });
 
+                // What each line's stock cost, for farm profit: bought stock at its landed average (null = the item
+                // was never bought, so unknown), farm-made nothing, and QR bottles start at nothing and add their
+                // own cost as each is scanned out.
+                let costs: (Prisma.Decimal | null)[] = data.items.map(() => new Prisma.Decimal(0));
+                if (data.kind === "STOCK") {
+                    const base = await SaleService.deductStock(tx, sale.id, data);
+                    costs = await Promise.all(
+                        base.map((qty, i) => stockLineCost(data.items[i]!.item_id, qty)),
+                    );
+                }
+
                 await tx.saleItem.createMany({
-                    data: itemsWithTotals.map((item) => ({
+                    data: itemsWithTotals.map((item, i) => ({
                         sale_id: sale.id,
                         item_id: item.item_id,
                         quantity: item.quantity,
@@ -358,10 +385,9 @@ export const SaleService = {
                             discount_value: item.discount_value!,
                         }),
                         total_price: item.total_price,
+                        cost_total: costs[i] ?? null,
                     })),
                 });
-
-                if (data.kind === "STOCK") await SaleService.deductStock(tx, sale.id, data);
 
                 await recordPaidAtCreate(tx, {
                     ref_type: "SALE",

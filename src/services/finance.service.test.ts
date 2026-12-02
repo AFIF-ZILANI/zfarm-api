@@ -136,6 +136,33 @@ describe("FinanceService", () => {
             },
         });
         ids.sales.push(sale.id);
+        // April: 2 bags of feed sold for 300 that cost 220, and a 40 line whose item has no purchase history
+        // (cost unknown, so it adds revenue but no cost).
+        for (const [total, lines] of [
+            [300, [{ qty: 2, price: 150, cost: 220 }]],
+            [40, [{ qty: 1, price: 40, cost: null }]],
+        ] as const) {
+            const april = await prisma.sale.create({
+                data: {
+                    sale_date: d(10, 3),
+                    total,
+                    paid_amount: 0,
+                    due_amount: 0,
+                    recorded_by_id: profile.id,
+                    items: {
+                        create: lines.map((l) => ({
+                            item_id: feed.id,
+                            quantity: l.qty,
+                            unit: "KG",
+                            unit_price: l.price,
+                            total_price: l.qty * l.price,
+                            cost_total: l.cost,
+                        })),
+                    },
+                },
+            });
+            ids.sales.push(april.id);
+        }
         ids.birdSale = (
             await prisma.birdSale.create({
                 data: {
@@ -200,6 +227,7 @@ describe("FinanceService", () => {
         await prisma.payment.deleteMany({ where: { id: { in: ids.payments } } });
         await prisma.expense.deleteMany({ where: { id: { in: ids.expenses } } });
         await prisma.birdSale.deleteMany({ where: { id: ids.birdSale } });
+        await prisma.saleItem.deleteMany({ where: { sale_id: { in: ids.sales } } });
         await prisma.sale.deleteMany({ where: { id: { in: ids.sales } } });
         await prisma.consumption.deleteMany({ where: { id: ids.consumption } });
         await prisma.purchaseItem.deleteMany({ where: { purchase_id: { in: ids.purchases } } });
@@ -233,6 +261,15 @@ describe("FinanceService", () => {
         expect([feb.revenue, feb.costs, feb.cash, feb.receivables, feb.payables]).toEqual([
             0, 0, 0, 0, 1000,
         ]);
+    });
+
+    test("stock sold: its cost is a cost line and counts in the total; an unknown cost adds nothing", async () => {
+        const { current: apr } = await FinanceService.summary({ from: d(1, 3), to: d(1, 4) });
+        expect([apr.revenue, apr.costs, apr.net_profit]).toEqual([340, 220, 120]);
+        expect(apr.cost_breakdown.find((c) => c.kind === "STOCK_SOLD")).toMatchObject({
+            code: "STOCK_SOLD",
+            amount: 220,
+        });
     });
 
     test("an explicit comparison period is used as given", async () => {

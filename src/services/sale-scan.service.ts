@@ -5,6 +5,7 @@ import { audit } from "@lib/audit";
 import { isNonDepleting, lockLot, unitAmount, unitLocation } from "@lib/coded-stock";
 import { lockedUnit } from "@services/stock-unit.service";
 import { StockLedgerService } from "@services/stock-ledger.service";
+import { bottleCost } from "@lib/sale-cost";
 
 /** Manager-facing: scanning a QR sale's bottles out on the phone. Managers never see money (finance stays the
  *  admin's), so everything here is selected field by field -- no prices, totals, paid or due. */
@@ -171,6 +172,10 @@ export const SaleScanService = {
                     sold_at: new Date(),
                     sold_by_id: actor_id,
                 },
+            });
+            await tx.saleItem.update({
+                where: { id: line.id },
+                data: { cost_total: { increment: await bottleCost(tx, unit.id) } },
             });
             await audit(tx, {
                 table: "StockUnit",
