@@ -7,7 +7,11 @@ import {
     sharedInstrumentId,
     sharedWarehouseId,
 } from "@lib/test-fixtures";
-import { cleanReturnedSales, makeReturnedSale } from "@lib/returned-sale-fixture";
+import {
+    cleanReturnedSales,
+    makeOwingAfterRefund,
+    makeReturnedSale,
+} from "@lib/returned-sale-fixture";
 import { cleanCustomers, makeCustomer } from "@lib/customer-test-fixtures";
 
 // Everything is dated March 2010 (with one February purchase), years before any real or simulated data, so
@@ -318,7 +322,9 @@ describe("FinanceService", () => {
         const midway = e(15); // sold and paid, not yet returned
         const monthEnd = e(1, 3);
         const returnedIds: string[] = [];
+        let account: string;
         let customer: string;
+        const extra: string[] = [];
         let base: {
             mid: Awaited<ReturnType<typeof balancesAt>>;
             end: Awaited<ReturnType<typeof balancesAt>>;
@@ -326,7 +332,7 @@ describe("FinanceService", () => {
         };
 
         beforeAll(async () => {
-            const account = await sharedInstrumentId();
+            account = await sharedInstrumentId();
             customer = await makeCustomer();
             base = {
                 mid: await balancesAt(midway),
@@ -357,7 +363,7 @@ describe("FinanceService", () => {
         });
         afterAll(async () => {
             await cleanReturnedSales(returnedIds);
-            await cleanCustomers({ customers: [customer], accounts: [], profiles: [] });
+            await cleanCustomers({ customers: [customer, ...extra], accounts: [], profiles: [] });
             await purgeAuditLog({ where: { changed_by_id: ids.profile } });
         });
 
@@ -392,6 +398,25 @@ describe("FinanceService", () => {
         test("the aged receivables list nets them too", async () => {
             const { receivables } = await FinanceService.owed(1);
             expect(receivables.total - base.owed).toBeCloseTo(220, 2);
+        });
+
+        test("aged receivables: money given back on a sale that still owes is owed again", async () => {
+            // 900, 500 paid, 540 back (140 refunded), a 200 receipt removed: 900 - 540 - (300 - 140) = 200 owed.
+            // Without the refund it would read 60.
+            const owing = await makeCustomer();
+            extra.push(owing);
+            returnedIds.push(
+                await makeOwingAfterRefund({
+                    actor: ids.profile,
+                    account,
+                    date: e(10),
+                    customer_id: owing,
+                }),
+            );
+            const row = (await FinanceService.owed(100_000)).receivables.top.find(
+                (r) => r.id === owing,
+            );
+            expect(row?.due).toBe(200);
         });
     });
 });

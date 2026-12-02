@@ -12,7 +12,8 @@ import { Prisma } from "../../prisma/generated/prisma/client";
  * Using an advance on a sale adds no line: the earlier payment and the sale already balance.
  * A sale return is a credit line (RETURN, what it took off the sale); money a return gave back is a debit
  * line (SALE_REFUND). A return kept as advance shows the same give-back plus the advance received, so the
- * closing balance still agrees with customerBalance.
+ * closing balance still agrees with customerBalance; that received line is the money re-booked as an advance,
+ * not new money, so it stays out of `received` and sorts after the return and its give-back.
  *
  * ponytail: the whole history is read to run the balance, then cut to the range -- a few hundred rows per
  * customer. Start from a stored month-end balance if one customer ever has tens of thousands.
@@ -64,6 +65,8 @@ const dayOf = (d: Date) => farmDay(d).toISOString().slice(0, 10);
 type Entry = Omit<StatementLine, "adds" | "paid" | "balance"> & {
     amount: Prisma.Decimal;
     created_at: Date;
+    /** The advance a return kept: money already received, booked again -- not money received now. */
+    rebooked?: true;
 };
 /** Takes off the balance: money received, or a sale return's credit. */
 const isCredit = (k: StatementKind) => k === "PAYMENT" || k === "RETURN";
@@ -99,6 +102,9 @@ async function entriesFor(customer_id: string): Promise<Entry[]> {
         },
     });
 
+    const kept = new Set(
+        returns.flatMap((r) => (r.advance_payment_id ? [r.advance_payment_id] : [])),
+    );
     const billDate = new Map<string, Date>();
     for (const b of [...sales, ...birdSales]) billDate.set(b.id, b.sale_date);
     const billLabel = (ref_type: string, id: string) =>
@@ -195,6 +201,7 @@ async function entriesFor(customer_id: string): Promise<Entry[]> {
             note: g.note,
             amount: g.amount,
             created_at: g.created_at,
+            ...(kept.has(g.id) && { rebooked: true as const }),
             settled: refund
                 ? []
                 : parts.map((p) => ({
@@ -244,10 +251,13 @@ async function entriesFor(customer_id: string): Promise<Entry[]> {
         });
     }
 
+    // On one day the advance a return kept comes after the return and its give-back, so the balance never dips.
+    const rank = (e: Entry) =>
+        e.rebooked ? ORDER.indexOf("SALE_REFUND") + 0.5 : ORDER.indexOf(e.kind);
     return out.sort(
         (a, b) =>
             dayOf(a.date).localeCompare(dayOf(b.date)) ||
-            ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind) ||
+            rank(a) - rank(b) ||
             Number(a.created_at) - Number(b.created_at),
     );
 }
@@ -263,7 +273,7 @@ export const CustomerStatementService = {
         let sold = D(0);
         let received = D(0);
         const lines: StatementLine[] = [];
-        for (const { amount, created_at: _, ...e } of await entriesFor(customer_id)) {
+        for (const { amount, created_at: _, rebooked, ...e } of await entriesFor(customer_id)) {
             const day = dayOf(e.date);
             if (q.to !== undefined && day > q.to) break;
             balance = isCredit(e.kind) ? balance.minus(amount) : balance.plus(amount);
@@ -272,7 +282,7 @@ export const CustomerStatementService = {
                 continue;
             }
             if (e.kind === "SALE" || e.kind === "BIRD_SALE") sold = sold.plus(amount);
-            if (e.kind === "PAYMENT") received = received.plus(amount);
+            if (e.kind === "PAYMENT" && !rebooked) received = received.plus(amount);
             lines.push({
                 ...e,
                 // The day it is filed under, so what is shown always agrees with from / to.

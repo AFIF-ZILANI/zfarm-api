@@ -297,20 +297,22 @@ describe("statement", () => {
         // A third sale, unpaid, with nothing yet returned, so something is still owed.
         await makeSale(id, profileId, 250, at(12));
         const s = await statement(id);
-        // The 10th: the 180 kept as advance is received, then both returns credit, then both refunds go out.
+        // The 10th: both returns credit, both refunds go out, and the 180 kept as advance is booked last.
         expect(s.lines.map((l) => [l.kind, l.balance])).toEqual([
             ["SALE", "900.00"],
             ["SALE", "1800.00"],
             ["PAYMENT", "900.00"],
             ["PAYMENT", "0.00"],
-            ["PAYMENT", "-180.00"],
+            ["RETURN", "-180.00"],
             ["RETURN", "-360.00"],
-            ["RETURN", "-540.00"],
-            ["SALE_REFUND", "-360.00"],
             ["SALE_REFUND", "-180.00"],
+            ["SALE_REFUND", "0.00"],
+            ["PAYMENT", "-180.00"],
             ["SALE", "70.00"],
         ]);
-        expect(s.lines[4]!.settled).toEqual([{ label: "Advance", amount: "180.00" }]);
+        expect(s.lines[8]!.settled).toEqual([{ label: "Advance", amount: "180.00" }]);
+        // The advance is money already received, booked again: only the two 900 receipts are received.
+        expect([s.sold, s.received]).toEqual(["2050.00", "1800.00"]);
         const { owed, advance } = await customerBalance(prisma, id);
         expect([owed.toFixed(2), advance.toFixed(2)]).toEqual(["250.00", "180.00"]);
         expect(s.closing).toBe(owed.minus(advance).toFixed(2));

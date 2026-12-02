@@ -414,7 +414,8 @@ export const AnalyticsService = {
             // Only what stayed sold: the share of the line that came back is not revenue.
             const kept = row.total_price
                 .times(row.quantity.minus(row.returned_quantity))
-                .dividedBy(row.quantity);
+                .dividedBy(row.quantity)
+                .toDecimalPlaces(2);
             byCategory.set(
                 category,
                 (byCategory.get(category) ?? new Prisma.Decimal(0)).plus(kept),

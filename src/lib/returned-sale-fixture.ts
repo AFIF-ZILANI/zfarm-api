@@ -2,26 +2,23 @@
 import prisma from "@lib/db";
 import { SaleService } from "@services/sale.service";
 import { SaleReturnService } from "@services/sale-return.service";
+import { CustomerPaymentService } from "@services/customer-payment.service";
+import { receiveInput } from "@validators/customer-payment.validator";
 import { createSaleReturnSchema } from "@validators/sale-return.validator";
 import { seedStock, sharedWarehouseId } from "@lib/test-fixtures";
 
-/**
- * Five bags at 180 (total 900) sold on `date`, `paid` of it paid into `account` the same day. Then one bag
- * (credit 180) comes back on `return_date`: the paid money beyond what was owed goes back as a REFUND from
- * `account`, or is kept as the customer's ADVANCE (needs a customer). `cost` sets what the five bags cost
- * the farm before the return, so the return takes a fifth of it back.
- */
-export async function makeReturnedSale(f: {
+type Sold = {
     actor: string;
     account: string;
     date: Date;
-    return_date?: Date;
     paid?: number;
-    how?: "REFUND" | "ADVANCE";
     customer_id?: string;
     batch_id?: string;
     cost?: number;
-}) {
+};
+
+/** Five bags at 180 (total 900), `paid` (900 unless said) of it paid into the account the same day. */
+async function sellFiveBags(f: Sold) {
     const item = await prisma.item.create({
         data: {
             name: `Returned ${crypto.randomUUID()}`,
@@ -46,12 +43,23 @@ export async function makeReturnedSale(f: {
     const line = sale!.items[0]!;
     if (f.cost !== undefined)
         await prisma.saleItem.update({ where: { id: line.id }, data: { cost_total: f.cost } });
-    await SaleReturnService.create(
-        sale!.id,
+    return { sale_id: sale!.id, line_id: line.id };
+}
+
+/** `bags` of the sale's line come back (180 credit each) on `return_date`, the money beyond what was owed going
+ * back as a REFUND from `account` or kept as the customer's ADVANCE. */
+function returnBags(
+    f: { actor: string; account: string; how?: "REFUND" | "ADVANCE" },
+    sold: { sale_id: string; line_id: string },
+    bags: number,
+    return_date: Date,
+) {
+    return SaleReturnService.create(
+        sold.sale_id,
         createSaleReturnSchema.parse({
-            return_date: f.return_date ?? f.date,
+            return_date,
             reason: "Came back",
-            lines: [{ sale_item_id: line.id, quantity: 1 }],
+            lines: [{ sale_item_id: sold.line_id, quantity: bags }],
             money_back:
                 f.how === "ADVANCE"
                     ? { how: "ADVANCE" }
@@ -59,7 +67,41 @@ export async function makeReturnedSale(f: {
         }),
         f.actor,
     );
-    return sale!.id;
+}
+
+/**
+ * Five bags at 180 (total 900) sold on `date`, `paid` of it paid into `account` the same day. Then one bag
+ * (credit 180) comes back on `return_date`: the paid money beyond what was owed goes back as a REFUND from
+ * `account`, or is kept as the customer's ADVANCE (needs a customer). `cost` sets what the five bags cost
+ * the farm before the return, so the return takes a fifth of it back.
+ */
+export async function makeReturnedSale(
+    f: Sold & { return_date?: Date; how?: "REFUND" | "ADVANCE" },
+) {
+    const sold = await sellFiveBags(f);
+    await returnBags(f, sold, 1, f.return_date ?? f.date);
+    return sold.sale_id;
+}
+
+/**
+ * A customer's sale of 900 that still owes 200 although money was given back on it: 300 paid when sold and 200
+ * received later (500 paid, 400 owed), three bags (540) come back so 140 of what was paid is refunded, then the
+ * 200 receipt is removed as entered by mistake. The only way a refunded sale ends up owing: 900 - 540 - (300 - 140).
+ */
+export async function makeOwingAfterRefund(f: {
+    actor: string;
+    account: string;
+    date: Date;
+    customer_id: string;
+}) {
+    const sold = await sellFiveBags({ ...f, paid: 300 });
+    const receipt = await CustomerPaymentService.receive(f.customer_id, {
+        ...receiveInput.parse({ amount: 200, payment_date: f.date, instrument_id: f.account }),
+        recorded_by_id: f.actor,
+    });
+    await returnBags(f, sold, 3, f.date);
+    await CustomerPaymentService.remove(f.customer_id, receipt!.id, "Entered twice", f.actor);
+    return sold.sale_id;
 }
 
 /** Removes these sales with everything a return left behind: lines, returns, the advance they kept, payments,
