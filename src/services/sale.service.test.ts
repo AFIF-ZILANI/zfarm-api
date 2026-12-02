@@ -178,6 +178,37 @@ describe("SaleService", () => {
         );
         expect(parseFloat(after.total_due) - parseFloat(before.total_due)).toBeCloseTo(80, 2);
     });
+
+    test("list and detail rows carry the true paid and due, payments made later included", async () => {
+        const account = await sharedInstrumentId();
+        const sale = await SaleService.create({
+            kind: "STOCK",
+            sale_date: new Date(),
+            warehouse_id: warehouseId,
+            paid_amount: 30,
+            paid_to_instrument_id: account,
+            recorded_by_id: profileId,
+            items: [{ item_id: itemId, quantity: 1, unit: "BAG", unit_price: 100 }],
+        });
+        createdSaleIds.push(sale!.id);
+        await PaymentService.create({
+            ref_type: "SALE",
+            ref_id: sale!.id,
+            amount: 20,
+            payment_date: new Date(),
+            to_instrument_id: account,
+        });
+
+        const detail = await SaleService.getById(sale!.id);
+        expect([detail.paid, detail.due]).toEqual(["50.00", "50.00"]);
+        // The stored snapshot is still in the response for old clients.
+        expect(detail.paid_amount.toNumber()).toBe(0);
+        expect(detail.due_amount.toNumber()).toBe(100);
+
+        const { sales } = await SaleService.getAll({ page: 1, limit: 100 });
+        const row = sales.find((s) => s.id === sale!.id)!;
+        expect([row.paid, row.due]).toEqual(["50.00", "50.00"]);
+    });
 });
 
 describe("SaleService stock", () => {

@@ -7,6 +7,7 @@ import { AppError } from "@lib/app-error";
 import { handlePrismaWriteError } from "@lib/prisma-errors";
 import { findByClientKey } from "@lib/client-key";
 import { toSkipTake, buildMeta } from "@lib/pagination";
+import { birdSaleMoney, moneyFields } from "@lib/sale-money";
 import type {
     BirdSalesSummaryQuery,
     CreateBirdSaleInput,
@@ -43,7 +44,14 @@ export const BirdSaleService = {
             }),
             prisma.birdSale.count({ where }),
         ]);
-        return { birdSales, meta: buildMeta(total, query) };
+        const paid = await birdSaleMoney(
+            prisma,
+            birdSales.map((s) => s.id),
+        );
+        return {
+            birdSales: birdSales.map((s) => ({ ...s, ...moneyFields(paid, s.id) })),
+            meta: buildMeta(total, query),
+        };
     },
 
     /** Whole-set totals for the Bird Sales KPI row -- same rationale as
@@ -82,7 +90,7 @@ export const BirdSaleService = {
     async getById(id: string) {
         const birdSale = await prisma.birdSale.findUnique({ where: { id }, include: withHouses });
         if (!birdSale) throw AppError.notFound("BirdSale");
-        return birdSale;
+        return { ...birdSale, ...moneyFields(await birdSaleMoney(prisma, [id]), id) };
     },
 
     /** total_amount/due_amount are the only server-computed money fields --

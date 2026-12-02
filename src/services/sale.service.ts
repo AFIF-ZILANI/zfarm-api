@@ -12,6 +12,7 @@ import { getItemLocationBalance } from "@lib/stock-balance";
 import { StockLedgerService } from "@services/stock-ledger.service";
 import { isNonDepleting } from "@lib/coded-stock";
 import { computeDiscount } from "@lib/discount";
+import { saleMoney, moneyFields } from "@lib/sale-money";
 import { soldBottles } from "@services/sale-scan.service";
 import type {
     CreateSaleInput,
@@ -127,10 +128,17 @@ export const SaleService = {
             }),
             prisma.sale.count({ where }),
         ]);
-        const scanned = await scannedByLine(sales.flatMap((s) => s.items.map((l) => l.id)));
+        const [scanned, paid] = await Promise.all([
+            scannedByLine(sales.flatMap((s) => s.items.map((l) => l.id))),
+            saleMoney(
+                prisma,
+                sales.map((s) => s.id),
+            ),
+        ]);
         return {
             sales: sales.map((s) => ({
                 ...s,
+                ...moneyFields(paid, s.id),
                 // QR sales only: how many bottles the sale needs and how many have been scanned out so far.
                 scan:
                     s.kind === "CODED"
@@ -191,9 +199,13 @@ export const SaleService = {
         });
         if (!sale) throw AppError.notFound("Sale");
         const lineIds = sale.items.map((l) => l.id);
-        const scanned = await scannedByLine(lineIds);
+        const [scanned, paid] = await Promise.all([
+            scannedByLine(lineIds),
+            saleMoney(prisma, [id]),
+        ]);
         return {
             ...sale,
+            ...moneyFields(paid, id),
             items: sale.items.map((l) => ({ ...l, scanned: scanned.get(l.id) ?? 0 })),
             bottles: sale.kind === "CODED" ? await soldBottles(lineIds) : [],
         };

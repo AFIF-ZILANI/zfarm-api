@@ -2,6 +2,7 @@ import { describe, test, expect, beforeAll, afterAll } from "bun:test";
 import prisma from "@lib/db";
 import { BatchService } from "./batch.service";
 import { BirdSaleService } from "./bird-sale.service";
+import { PaymentService } from "./payment.service";
 import { createBirdSaleSchema } from "@validators/bird-sale.validator";
 import { houseNumber, sharedInstrumentId, purgeAuditLog } from "@lib/test-fixtures";
 
@@ -401,6 +402,45 @@ describe("BirdSaleService", () => {
             2,
         );
         expect(parseFloat(after.total_due) - parseFloat(before.total_due)).toBeCloseTo(60, 2);
+    });
+
+    test("list and detail rows carry the true paid and due, payments made later included", async () => {
+        const batch = await newRunningBatch(100);
+        const account = await sharedInstrumentId();
+        const sale = await BirdSaleService.create({
+            batch_id: batch.id,
+            house_id: houseId,
+            sale_date: new Date(),
+            grade: "HIGH",
+            birds_count: 10,
+            dholta_in_g: 0,
+            total_katha: 1,
+            total_weight: 20,
+            net_weight: 20,
+            price_per_kg: 50, // 1000
+            discount_amount: 100, // owed 900
+            paid_amount: 300,
+            paid_to_instrument_id: account,
+            recorded_by_id: profileId,
+        });
+        createdSaleIds.push(sale!.id);
+        await PaymentService.create({
+            ref_type: "BIRD_SALE",
+            ref_id: sale!.id,
+            amount: 200,
+            payment_date: new Date(),
+            to_instrument_id: account,
+        });
+
+        const detail = await BirdSaleService.getById(sale!.id);
+        expect([detail.paid, detail.due]).toEqual(["500.00", "400.00"]);
+        // The stored snapshot is still in the response for old clients.
+        expect(detail.paid_amount.toNumber()).toBe(0);
+        expect(detail.due_amount.toNumber()).toBe(900);
+
+        const { birdSales } = await BirdSaleService.getAll({ page: 1, limit: 100 });
+        const row = birdSales.find((s) => s.id === sale!.id)!;
+        expect([row.paid, row.due]).toEqual(["500.00", "400.00"]);
     });
 
     describe("client_key", () => {
