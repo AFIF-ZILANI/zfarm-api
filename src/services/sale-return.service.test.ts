@@ -256,6 +256,25 @@ describe("SaleReturnService", () => {
         expect(await prisma.auditLog.count({ where: { record_id: r.id } })).toBe(1);
     });
 
+    test("a return or a cancel can't be dated before the sale; the sale's own day is fine", async () => {
+        const s = await bags([[2, 50]]);
+        const line = await lineOf(s.id);
+        const dayBefore = new Date(today.getTime() - 86_400_000);
+        const want = "400 A return can't be dated before the sale";
+        expect(
+            await refusal(
+                ret(s.id, {
+                    return_date: dayBefore,
+                    lines: [{ sale_item_id: line.id, quantity: 1 }],
+                }),
+            ),
+        ).toBe(want);
+        expect(await refusal(cancelIt(s.id, { return_date: dayBefore }))).toBe(want);
+        expect(await prisma.saleReturn.count({ where: { sale_id: s.id } })).toBe(0);
+        const ok = await ret(s.id, { lines: [{ sale_item_id: line.id, quantity: 1 }] });
+        expect(ok.credit.toFixed(2)).toBe("50.00");
+    });
+
     test("CODED: one scanned bottle back to BOUND where it was, one unscanned pack dropped", async () => {
         const s = await sell({
             kind: "CODED",

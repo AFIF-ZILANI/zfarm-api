@@ -2,6 +2,7 @@ import prisma from "@lib/db";
 import { AppError } from "@lib/app-error";
 import { audit } from "@lib/audit";
 import { assertBatchOpen } from "@lib/batch-guards";
+import { farmDay } from "@lib/farm-day";
 import { lockLot } from "@lib/coded-stock";
 import { lineCredit } from "@lib/return-math";
 import { bottleCost } from "@lib/sale-cost";
@@ -103,6 +104,11 @@ async function returnInTx(
     });
     if (sale.status === "CANCELLED")
         throw AppError.conflict("This sale is cancelled -- nothing more can come back");
+    // Farm days, so a sale entered with a time and a return dated that day still agree.
+    if (farmDay(input.return_date) < farmDay(sale.sale_date))
+        throw AppError.badRequest("A return can't be dated before the sale", {
+            fields: { return_date: "Pick the sale's date or a later one" },
+        });
     if (sale.batch_id) await assertBatchOpen(tx, sale.batch_id);
     const asked = input.lines ?? (await remainder(tx, sale.items, sale.kind));
 
