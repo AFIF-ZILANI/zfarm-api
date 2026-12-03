@@ -1617,6 +1617,31 @@ and the vaccine schedule).
   `GET /api/sale-scans` lists sales still waiting, and `POST /api/sale-scans/:id/scan` takes
   `{ stock_unit_id }`. Managers see this money-free view; they never read `/sales` itself.
 
+#### Counter sale (the phone's scan-first basket)
+
+Manager-level `/api/counter/*` (workers and other roles are refused; `/sales` and `/payment-instruments`
+stay admin-only). Online only. Design: `docs/superpowers/specs/2026-12-03-mobile-counter-sale-design.md`.
+
+- `GET /counter/units/:id` -- the scan lookup: `{ id, status, item_id, item_name, unit, size, cost, last_price }`.
+  `cost` is that bottle's landed purchase cost; `last_price` is what the item last sold at (or null).
+- `GET /counter/stock-items?warehouse_id=` -- bought-stock items with a balance there: `{ item_id, name,
+  base_unit, available, units[{ unit, factor_to_base }], cost_per_base, last_price }`.
+- `GET /counter/customers?search=` -- active customers by name or mobile (max 30): `{ id, name, mobile,
+  company, owed }`. `POST /counter/customers` creates one (`name`, `mobile`; address, company optional).
+- `GET /counter/accounts` -- active farm accounts, `{ id, label, type }` only.
+- `POST /counter/sales` -- **Save**. Body: `client_key` (uuid, one per attempt), `sale_date`, `customer_id?`,
+  `warehouse_id?` (needed with stock lines), `qr_lines[{ item_id, unit_price, discount?, stock_unit_ids[] }]` (one
+  line per item), `stock_lines[{ item_id, unit, quantity, unit_price, discount? }]`, bill `discount?`
+  (`{ type: FLAT|PERCENT, value }`), `paid_amount`, `paid_to_instrument_id?`, `note?`. One transaction creates a
+  `CODED` sale and/or a `STOCK` sale, takes the scanned bottles out, and records the payment; any refusal saves
+  nothing. A percent bill discount applies to each sale, a flat one is split by subtotal; the payment fills the QR
+  sale first. A customer is required when `paid_amount` is below the total. A sold or wrong bottle is a 409 whose
+  `extensions.bottles` lists `{ id, reason }`. Resending the same `client_key` returns the same bill. Response:
+  `{ sales[{ id, kind, total, paid, due }], subtotal, discount, total, paid, due, bottles }`.
+- `GET /counter/sales` -- this manager's sales of the last 30 days; `GET /counter/sales/:id` -- one, read-only
+  (lines at sold prices, discounts, scan progress, payments with the account name). Never carries the farm's
+  cost of the stock sold.
+
 ### 19.6 Stock units: counting, bulk fixes and uncoded transfers
 
 - `POST /api/stock-units/bulk` applies one `action` (`FINISH`, `START`, `MOVE`, `RETURN`,

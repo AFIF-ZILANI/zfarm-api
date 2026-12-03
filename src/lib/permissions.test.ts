@@ -66,6 +66,28 @@ describe("canAccess", () => {
         }
     });
 
+    test("managers use the counter-sale routes; workers and other roles never do", () => {
+        const routes = [
+            ["GET", "/counter/units/abc"],
+            ["GET", "/counter/stock-items"],
+            ["GET", "/counter/customers"],
+            ["POST", "/counter/customers"],
+            ["GET", "/counter/accounts"],
+            ["POST", "/counter/sales"],
+            ["GET", "/counter/sales"],
+            ["GET", "/counter/sales/abc"],
+        ] as const;
+        for (const [m, p] of routes) {
+            expect(canAccess(manager, m, p, none)).toBe(true);
+            expect(canAccess(worker, m, p, none)).toBe(false);
+            expect(canAccess(other, m, p, none)).toBe(false);
+        }
+        // The counter is not a back door to the admin's money screens or to editing anything.
+        expect(canAccess(manager, "GET", "/payment-instruments", none)).toBe(false);
+        expect(canAccess(manager, "DELETE", "/counter/sales/abc", none)).toBe(false);
+        expect(canAccess(manager, "POST", "/counter/customers/abc", none)).toBe(false);
+    });
+
     test("admins reach everything", () => {
         for (const [m, p] of [
             ["GET", "/admins"],

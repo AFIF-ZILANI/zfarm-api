@@ -94,118 +94,128 @@ async function withCounts(sales: SelectedSale[]) {
 }
 
 export const SaleScanService = {
-    /** One bottle out of a QR sale: it must be sealed, its item on the sale, and that line not yet full. Only now
-     *  does stock leave -- the whole bottle, from wherever it is -- and the bottle reads SOLD. */
-    async scan(sale_id: string, stock_unit_id: string, actor_id: string): Promise<ScanResult> {
-        return prisma.$transaction(async (tx) => {
-            const sale = await tx.sale.findUnique({ where: { id: sale_id }, select: saleSelect });
-            if (!sale) throw AppError.notFound("Sale");
-            if (sale.kind !== "CODED") throw AppError.conflict("This sale isn't for QR items");
-            if (sale.status === "CANCELLED") throw cancelled();
+    /** One bottle out of a QR sale, inside the caller's transaction: it must be sealed, its item on the sale, and
+     *  that line not yet full. Only now does stock leave -- the whole bottle, from wherever it is -- and the bottle
+     *  reads SOLD. `scan` wraps it in its own transaction. */
+    async scanIn(
+        tx: Prisma.TransactionClient,
+        sale_id: string,
+        stock_unit_id: string,
+        actor_id: string,
+    ): Promise<ScanResult> {
+        const sale = await tx.sale.findUnique({ where: { id: sale_id }, select: saleSelect });
+        if (!sale) throw AppError.notFound("Sale");
+        if (sale.kind !== "CODED") throw AppError.conflict("This sale isn't for QR items");
+        if (sale.status === "CANCELLED") throw cancelled();
 
-            const exists = await tx.stockUnit.findUnique({
-                where: { id: stock_unit_id },
-                select: { id: true },
-            });
-            if (!exists) {
-                const detail = "This code isn't in the system";
-                throw new AppError({ message: detail, status: 404, detail });
-            }
-            const unit = await lockedUnit(tx, stock_unit_id);
-            const progress = async (line: SelectedSale["items"][number]): Promise<ScanResult> => {
-                const scanned = await scannedByLine(
-                    tx,
-                    sale.items.map((l) => l.id),
-                );
-                return {
-                    line_id: line.id,
-                    item_name: line.item.name,
-                    scanned: scanned.get(line.id) ?? 0,
-                    quantity: toScan(line),
-                    sale_done: sale.items.every((l) => (scanned.get(l.id) ?? 0) >= toScan(l)),
-                };
-            };
-
-            // A double tap or a lost response: the bottle already went out on this very sale.
-            const own = sale.items.find((l) => l.id === unit.sale_item_id);
-            if (own) return progress(own);
-
-            if (unit.status === "SOLD") throw AppError.conflict("Already sold");
-            if (unit.status === "IN_USE") throw AppError.conflict("This pack has been opened");
-            if (unit.status !== "BOUND" || !unit.purchase_item)
-                throw AppError.conflict(`This pack is ${statusWords(unit.status)}`);
-            const lot = unit.purchase_item;
-            if (isNonDepleting(lot.item.category))
-                throw AppError.conflict("Equipment can't be sold yet");
-
-            const ofItem = () => sale.items.filter((l) => l.item_id === lot.item_id);
-            const itemName = (
-                await tx.item.findUniqueOrThrow({
-                    where: { id: lot.item_id },
-                    select: { name: true },
-                })
-            ).name;
-            if (!ofItem().length) throw AppError.conflict(`${itemName} isn't on this sale`);
-            // One lock per line so two scans can't both take its last slot -- in id order, like a return's, so
-            // the two can't deadlock.
-            const lineIds = ofItem().map((l) => l.id);
-            for (const id of lineIds.sort())
-                await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${id}, 0))`;
-            // A return or cancel may have committed while this waited: count against the sale as it is now.
-            const live = await tx.sale.findUniqueOrThrow({
-                where: { id: sale_id },
-                select: saleSelect,
-            });
-            if (live.status === "CANCELLED") throw cancelled();
-            sale.items = live.items;
-            const lines = ofItem();
-            let line: (typeof lines)[number] | undefined;
-            for (const l of lines) {
-                if ((await tx.stockUnit.count({ where: { sale_item_id: l.id } })) < toScan(l)) {
-                    line = l;
-                    break;
-                }
-            }
-            if (!line) {
-                const wanted = lines.reduce((sum, l) => sum + toScan(l), 0);
-                throw AppError.conflict(`All ${wanted} ${itemName} packs are already scanned`);
-            }
-
-            await lockLot(tx, lot.id);
-            const amount = await unitAmount(tx, unit.id, lot);
-            await StockLedgerService.record(tx, {
-                item_id: lot.item_id,
-                quantity: amount,
-                direction: "OUT",
-                reason: "SALE",
-                ref_type: "SALE",
-                // The bottle, not the sale: codedRemaining matches a lot's outflows by unit id.
-                ref_id: unit.id,
-                ...(await unitLocation(tx, unit.id, lot)),
-            });
-            await tx.stockUnit.update({
-                where: { id: unit.id },
-                data: {
-                    status: "SOLD",
-                    sale_item_id: line.id,
-                    sold_at: new Date(),
-                    sold_by_id: actor_id,
-                },
-            });
-            await tx.saleItem.update({
-                where: { id: line.id },
-                data: { cost_total: { increment: await bottleCost(tx, unit.id) } },
-            });
-            await audit(tx, {
-                table: "StockUnit",
-                record_id: unit.id,
-                action: "UPDATE",
-                actor_id,
-                note: "Bottle sold",
-                after: { sale_id, sale_item_id: line.id, amount: amount.toString() },
-            });
-            return progress(line);
+        const exists = await tx.stockUnit.findUnique({
+            where: { id: stock_unit_id },
+            select: { id: true },
         });
+        if (!exists) {
+            const detail = "This code isn't in the system";
+            throw new AppError({ message: detail, status: 404, detail });
+        }
+        const unit = await lockedUnit(tx, stock_unit_id);
+        const progress = async (line: SelectedSale["items"][number]): Promise<ScanResult> => {
+            const scanned = await scannedByLine(
+                tx,
+                sale.items.map((l) => l.id),
+            );
+            return {
+                line_id: line.id,
+                item_name: line.item.name,
+                scanned: scanned.get(line.id) ?? 0,
+                quantity: toScan(line),
+                sale_done: sale.items.every((l) => (scanned.get(l.id) ?? 0) >= toScan(l)),
+            };
+        };
+
+        // A double tap or a lost response: the bottle already went out on this very sale.
+        const own = sale.items.find((l) => l.id === unit.sale_item_id);
+        if (own) return progress(own);
+
+        if (unit.status === "SOLD") throw AppError.conflict("Already sold");
+        if (unit.status === "IN_USE") throw AppError.conflict("This pack has been opened");
+        if (unit.status !== "BOUND" || !unit.purchase_item)
+            throw AppError.conflict(`This pack is ${statusWords(unit.status)}`);
+        const lot = unit.purchase_item;
+        if (isNonDepleting(lot.item.category))
+            throw AppError.conflict("Equipment can't be sold yet");
+
+        const ofItem = () => sale.items.filter((l) => l.item_id === lot.item_id);
+        const itemName = (
+            await tx.item.findUniqueOrThrow({
+                where: { id: lot.item_id },
+                select: { name: true },
+            })
+        ).name;
+        if (!ofItem().length) throw AppError.conflict(`${itemName} isn't on this sale`);
+        // One lock per line so two scans can't both take its last slot -- in id order, like a return's, so
+        // the two can't deadlock.
+        const lineIds = ofItem().map((l) => l.id);
+        for (const id of lineIds.sort())
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${id}, 0))`;
+        // A return or cancel may have committed while this waited: count against the sale as it is now.
+        const live = await tx.sale.findUniqueOrThrow({
+            where: { id: sale_id },
+            select: saleSelect,
+        });
+        if (live.status === "CANCELLED") throw cancelled();
+        sale.items = live.items;
+        const lines = ofItem();
+        let line: (typeof lines)[number] | undefined;
+        for (const l of lines) {
+            if ((await tx.stockUnit.count({ where: { sale_item_id: l.id } })) < toScan(l)) {
+                line = l;
+                break;
+            }
+        }
+        if (!line) {
+            const wanted = lines.reduce((sum, l) => sum + toScan(l), 0);
+            throw AppError.conflict(`All ${wanted} ${itemName} packs are already scanned`);
+        }
+
+        await lockLot(tx, lot.id);
+        const amount = await unitAmount(tx, unit.id, lot);
+        await StockLedgerService.record(tx, {
+            item_id: lot.item_id,
+            quantity: amount,
+            direction: "OUT",
+            reason: "SALE",
+            ref_type: "SALE",
+            // The bottle, not the sale: codedRemaining matches a lot's outflows by unit id.
+            ref_id: unit.id,
+            ...(await unitLocation(tx, unit.id, lot)),
+        });
+        await tx.stockUnit.update({
+            where: { id: unit.id },
+            data: {
+                status: "SOLD",
+                sale_item_id: line.id,
+                sold_at: new Date(),
+                sold_by_id: actor_id,
+            },
+        });
+        await tx.saleItem.update({
+            where: { id: line.id },
+            data: { cost_total: { increment: await bottleCost(tx, unit.id) } },
+        });
+        await audit(tx, {
+            table: "StockUnit",
+            record_id: unit.id,
+            action: "UPDATE",
+            actor_id,
+            note: "Bottle sold",
+            after: { sale_id, sale_item_id: line.id, amount: amount.toString() },
+        });
+        return progress(line);
+    },
+
+    async scan(sale_id: string, stock_unit_id: string, actor_id: string): Promise<ScanResult> {
+        return prisma.$transaction((tx) =>
+            SaleScanService.scanIn(tx, sale_id, stock_unit_id, actor_id),
+        );
     },
 
     /** QR sales with bottles still to scan, oldest first -- the phone's list. */

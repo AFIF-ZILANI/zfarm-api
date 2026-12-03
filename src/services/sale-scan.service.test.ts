@@ -27,6 +27,7 @@ describe("SaleScanService", () => {
     let openedX: string; // an opened X bottle
     let yUnit: string;
     const itemIds: string[] = [];
+    const extraSales: string[] = [];
 
     const newItem = async (name: string, over: Record<string, unknown> = {}) => {
         const item = await prisma.item.create({
@@ -130,7 +131,7 @@ describe("SaleScanService", () => {
     });
 
     afterAll(async () => {
-        const saleIds = Object.values(sale);
+        const saleIds = [...Object.values(sale), ...extraSales];
         await prisma.stockUnit.deleteMany({
             where: { purchase_item: { purchase_id: purchaseId } },
         });
@@ -184,6 +185,25 @@ describe("SaleScanService", () => {
         const again = await SaleScanService.scan(sale.a, lot1[0]!, actor);
         expect(again.scanned).toBe(1);
         expect(await prisma.stockLedger.count({ where: { ref_id: lot1[0]! } })).toBe(1);
+    });
+
+    test("scanIn inside a rolled-back transaction leaves the bottle sealed", async () => {
+        const [unitId] = (await lotOf(x.id, 1)) as [string];
+        const saleId = await codedSale(1);
+        extraSales.push(saleId);
+        const lineBefore = await prisma.saleItem.findFirstOrThrow({ where: { sale_id: saleId } });
+        await expect(
+            prisma.$transaction(async (tx) => {
+                await SaleScanService.scanIn(tx, saleId, unitId, actor);
+                throw new Error("roll back");
+            }),
+        ).rejects.toThrow("roll back");
+        const unit = await prisma.stockUnit.findUniqueOrThrow({ where: { id: unitId } });
+        expect(unit.status).toBe("BOUND");
+        expect(unit.sale_item_id).toBeNull();
+        const line = await prisma.saleItem.findUniqueOrThrow({ where: { id: lineBefore.id } });
+        expect(line.cost_total?.toString()).toBe(lineBefore.cost_total?.toString());
+        expect(await prisma.stockLedger.count({ where: { ref_id: unitId } })).toBe(0);
     });
 
     test("refusals", async () => {
