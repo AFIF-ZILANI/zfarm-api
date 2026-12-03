@@ -352,3 +352,163 @@ describe("CounterSaleService.create", () => {
         expect(await statusOf(b2)).toBe("BOUND");
     });
 });
+
+describe("CounterSaleService recent sales and detail", () => {
+    let wh: string;
+    let mine: string;
+    let theirs: string;
+    let instrument: string;
+    let customer: string;
+    let purchaseId: string;
+    let x: string;
+    let saved: { sales: { id: string }[] };
+    let waitingSale: string;
+    let otherSale: string;
+    let oldSale: string;
+    const customers: string[] = [];
+
+    const rand = () => `+880${Math.floor(1e9 + Math.random() * 8e9)}`;
+    const manager = async (name: string) =>
+        (await prisma.profiles.create({ data: { name, mobile: rand(), role: "ADMIN" } })).id;
+    const codedSale = async (recorded_by_id: string, sale_date: Date) =>
+        (
+            await prisma.sale.create({
+                data: {
+                    kind: "CODED",
+                    sale_date,
+                    total: 80,
+                    paid_amount: 0,
+                    due_amount: 80,
+                    recorded_by_id,
+                    items: { create: [{ item_id: x, quantity: 1, unit_price: 80, total_price: 80, cost_total: 55 }] },
+                },
+            })
+        ).id;
+
+    beforeAll(async () => {
+        wh = await sharedWarehouseId();
+        instrument = await sharedInstrumentId();
+        mine = await manager("Counter Mine");
+        theirs = await manager("Counter Theirs");
+        customer = await makeCustomer();
+        customers.push(customer);
+        purchaseId = (
+            await prisma.purchase.create({
+                data: {
+                    warehouse_id: wh,
+                    purchase_date: new Date("2026-11-01"),
+                    total_amount: 1000,
+                    paid_amount: 0,
+                    due_amount: 1000,
+                    recorded_by_id: mine,
+                },
+            })
+        ).id;
+        x = (
+            await prisma.item.create({
+                data: {
+                    name: `Recent X ${crypto.randomUUID()}`,
+                    normalized_key: `recent x ${crypto.randomUUID()}`,
+                    category: "MEDICINE",
+                    unit: "LITER",
+                    is_unit_tracked: true,
+                },
+            })
+        ).id;
+        const lot = await prisma.purchaseItem.create({
+            data: {
+                purchase_id: purchaseId,
+                item_id: x,
+                quantity: 100,
+                unit: "LITER",
+                base_quantity: 100,
+                unit_count: 1,
+                unit_price: 1,
+                total_price: 100,
+            },
+        });
+        const bottle = crypto.randomUUID();
+        await prisma.stockUnit.create({ data: { id: bottle, purchase_item_id: lot.id, status: "BOUND" } });
+        saved = await CounterSaleService.create(
+            {
+                client_key: crypto.randomUUID(),
+                sale_date: new Date(),
+                customer_id: customer,
+                qr_lines: [
+                    { item_id: x, unit_price: 100, discount: { type: "FLAT", value: 10 }, stock_unit_ids: [bottle] },
+                ],
+                stock_lines: [],
+                paid_amount: 40,
+                paid_to_instrument_id: instrument,
+            },
+            mine,
+        );
+        waitingSale = await codedSale(mine, new Date());
+        otherSale = await codedSale(theirs, new Date());
+        oldSale = await codedSale(mine, new Date(Date.now() - 31 * 86_400_000));
+    });
+
+    afterAll(async () => {
+        const profiles = [mine, theirs];
+        const sales = (
+            await prisma.sale.findMany({ where: { recorded_by_id: { in: profiles } }, select: { id: true } })
+        ).map((r) => r.id);
+        await prisma.stockUnit.deleteMany({ where: { purchase_item: { purchase_id: purchaseId } } });
+        await prisma.payment.deleteMany({ where: { ref_id: { in: sales } } });
+        await prisma.saleItem.deleteMany({ where: { sale_id: { in: sales } } });
+        await prisma.sale.deleteMany({ where: { id: { in: sales } } });
+        await prisma.purchaseItem.deleteMany({ where: { purchase_id: purchaseId } });
+        await prisma.purchase.delete({ where: { id: purchaseId } });
+        await prisma.stockLedger.deleteMany({ where: { item_id: x } });
+        await prisma.item.delete({ where: { id: x } });
+        await cleanCustomers({ customers, accounts: [], profiles });
+    });
+
+    test("recent(): only this manager's sales from the last 30 days, newest first", async () => {
+        const ids = (await CounterSaleService.recent(mine)).map((r) => r.id);
+        expect(ids).toContain(saved.sales[0]!.id);
+        expect(ids).toContain(waitingSale);
+        expect(ids).not.toContain(otherSale);
+        expect(ids).not.toContain(oldSale);
+        expect((await CounterSaleService.recent(theirs)).map((r) => r.id)).toEqual([otherSale]);
+    });
+
+    test("recent(): waiting_scan is true for a QR sale with bottles left, false once they are all scanned", async () => {
+        const rows = await CounterSaleService.recent(mine);
+        expect(rows.find((r) => r.id === waitingSale)?.waiting_scan).toBe(true);
+        expect(rows.find((r) => r.id === saved.sales[0]!.id)).toMatchObject({
+            waiting_scan: false,
+            total: "90.00",
+            paid: "40.00",
+            due: "50.00",
+            status: "ACTIVE",
+        });
+    });
+
+    test("detail(): lines at sold prices, discount, scan progress, the payment's account, the customer", async () => {
+        const d = await CounterSaleService.detail(saved.sales[0]!.id, mine);
+        expect(d.lines).toHaveLength(1);
+        expect(d.lines[0]).toMatchObject({
+            quantity: "1",
+            unit_price: "100.00",
+            discount_type: "FLAT",
+            discount_value: "10.00",
+            total_price: "90.00",
+            scanned: 1,
+        });
+        expect(d.payments).toEqual([
+            { date: expect.any(Date), amount: "40.00", account: "Shared Test Wallet" },
+        ]);
+        expect(d.customer_name).toBeTruthy();
+    });
+
+    test("detail(): another manager's sale is not found", async () => {
+        await expect(CounterSaleService.detail(otherSale, mine)).rejects.toMatchObject({ status: 404 });
+    });
+
+    test("neither read carries the farm's cost", async () => {
+        expect(JSON.stringify(await CounterSaleService.recent(mine))).not.toContain("cost_total");
+        expect(JSON.stringify(await CounterSaleService.detail(waitingSale, mine))).not.toContain("cost_total");
+        expect(JSON.stringify(await CounterSaleService.detail(saved.sales[0]!.id, mine))).not.toContain("cost");
+    });
+});

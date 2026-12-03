@@ -22,6 +22,36 @@ export type CounterSaleResult = {
     bottles: number;
 };
 
+export type CounterSaleRow = {
+    id: string;
+    kind: "CODED" | "STOCK";
+    sale_date: Date;
+    customer_name: string | null;
+    total: string;
+    paid: string;
+    due: string;
+    status: "ACTIVE" | "CANCELLED";
+    /** A QR sale with packs still to scan out. */
+    waiting_scan: boolean;
+};
+
+export type CounterSaleDetail = CounterSaleRow & {
+    discount_type: string | null;
+    discount_value: string | null;
+    lines: {
+        item_name: string;
+        quantity: string;
+        unit: string | null;
+        unit_price: string;
+        discount_type: string | null;
+        discount_value: string | null;
+        total_price: string;
+        scanned: number;
+    }[];
+    /** Money received on the sale, with the farm account it went into. */
+    payments: { date: Date; amount: string; account: string | null }[];
+};
+
 const D = (n: number | string) => new Prisma.Decimal(n);
 const tail = (id: string) => `…${id.slice(-7)}`;
 
@@ -77,6 +107,65 @@ async function checkBottles(lines: CounterSaleInput["qr_lines"]) {
         });
 }
 
+const rowSelect = {
+    id: true,
+    kind: true,
+    sale_date: true,
+    status: true,
+    total: true,
+    discount_type: true,
+    discount_value: true,
+    customer: { select: { profile: { select: { name: true } } } },
+    items: {
+        select: {
+            id: true,
+            quantity: true,
+            returned_quantity: true,
+            unit: true,
+            unit_price: true,
+            discount_type: true,
+            discount_value: true,
+            total_price: true,
+            item: { select: { name: true } },
+        },
+    },
+} satisfies Prisma.SaleSelect;
+type RowSale = Prisma.SaleGetPayload<{ select: typeof rowSelect }>;
+
+/** The list/detail row for these sales, and each line's scanned count (needed for detail too). Money is the true
+ *  paid and due (lib/sale-money.ts), never the stored snapshot. */
+async function rowsFor(sales: RowSale[]) {
+    const [money, scans] = await Promise.all([
+        saleMoney(prisma, sales.map((s) => s.id)),
+        prisma.stockUnit.groupBy({
+            by: ["sale_item_id"],
+            where: { sale_item_id: { in: sales.flatMap((s) => s.items.map((l) => l.id)) } },
+            _count: { _all: true },
+        }),
+    ]);
+    const scanned = new Map(scans.map((c) => [c.sale_item_id, c._count._all]));
+    return sales.map((s) => ({
+        sale: s,
+        scanned,
+        row: {
+            id: s.id,
+            kind: s.kind as "CODED" | "STOCK",
+            sale_date: s.sale_date,
+            customer_name: s.customer?.profile.name ?? null,
+            total: s.total.toFixed(2),
+            paid: money.get(s.id)!.paid.toFixed(2),
+            due: money.get(s.id)!.due.toFixed(2),
+            status: s.status,
+            waiting_scan:
+                s.kind === "CODED" &&
+                s.status === "ACTIVE" &&
+                s.items.some(
+                    (l) => (scanned.get(l.id) ?? 0) < l.quantity.minus(l.returned_quantity).toNumber(),
+                ),
+        } satisfies CounterSaleRow,
+    }));
+}
+
 /** The bill for sales already saved: used for the response and for a resend. */
 async function resultFor(ids: string[]): Promise<CounterSaleResult> {
     const sales = await prisma.sale.findMany({
@@ -127,6 +216,52 @@ export const CounterSaleService = {
         } catch (err) {
             return handlePrismaWriteError(err);
         }
+    },
+
+    /** This manager's sales of the last 30 days, newest first. */
+    async recent(actor_id: string): Promise<CounterSaleRow[]> {
+        const since = new Date(Date.now() - 30 * 86_400_000);
+        const sales = await prisma.sale.findMany({
+            where: { recorded_by_id: actor_id, sale_date: { gte: since } },
+            select: rowSelect,
+            orderBy: [{ sale_date: "desc" }, { created_at: "desc" }],
+        });
+        return (await rowsFor(sales)).map((r) => r.row);
+    },
+
+    /** One of this manager's own sales, read-only. No cost anywhere in it. */
+    async detail(id: string, actor_id: string): Promise<CounterSaleDetail> {
+        const sale = await prisma.sale.findFirst({
+            where: { id, recorded_by_id: actor_id },
+            select: rowSelect,
+        });
+        if (!sale) throw AppError.notFound("Sale");
+        const { row, scanned } = (await rowsFor([sale]))[0]!;
+        const payments = await prisma.payment.findMany({
+            where: { ref_type: "SALE", ref_id: id },
+            include: { to_instrument: { select: { label: true } } },
+            orderBy: [{ payment_date: "asc" }, { created_at: "asc" }],
+        });
+        return {
+            ...row,
+            discount_type: sale.discount_type,
+            discount_value: sale.discount_value?.toFixed(2) ?? null,
+            lines: sale.items.map((l) => ({
+                item_name: l.item.name,
+                quantity: l.quantity.toString(),
+                unit: l.unit,
+                unit_price: l.unit_price.toFixed(2),
+                discount_type: l.discount_type,
+                discount_value: l.discount_value?.toFixed(2) ?? null,
+                total_price: l.total_price.toFixed(2),
+                scanned: scanned.get(l.id) ?? 0,
+            })),
+            payments: payments.map((p) => ({
+                date: p.payment_date,
+                amount: p.amount.toFixed(2),
+                account: p.to_instrument?.label ?? null,
+            })),
+        };
     },
 };
 
