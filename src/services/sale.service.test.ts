@@ -96,6 +96,29 @@ describe("SaleService", () => {
         );
     });
 
+    test("createIn rolls back with the caller's transaction", async () => {
+        const k1 = crypto.randomUUID();
+        const line = { item_id: itemId, quantity: 1, unit: "BAG" as const, unit_price: 5 };
+        const base = {
+            kind: "STOCK" as const,
+            sale_date: new Date(),
+            warehouse_id: warehouseId,
+            paid_amount: 0,
+            recorded_by_id: profileId,
+        };
+        await expect(
+            prisma.$transaction(async (tx) => {
+                await SaleService.createIn(tx, { ...base, client_key: k1, items: [line] });
+                // Refused: far more than the warehouse holds, so the whole transaction must undo the first sale.
+                await SaleService.createIn(tx, {
+                    ...base,
+                    items: [{ ...line, quantity: 999_999 }],
+                });
+            }),
+        ).rejects.toMatchObject({ status: 409 });
+        expect(await prisma.sale.count({ where: { client_key: k1 } })).toBe(0);
+    });
+
     test("paid_amount exceeding total throws bad-request", async () => {
         await expect(
             SaleService.create({

@@ -23,6 +23,23 @@ import type {
 } from "@validators/sale.validator";
 
 const include = { items: { include: { item: true } }, customer: true } as const;
+type SaleWithItems = Prisma.SaleGetPayload<{ include: typeof include }>;
+
+/** One line's total: quantity times unit price, less the line's own discount, to the cent. Shared with the
+ * counter sale, which needs each sale's subtotal before it splits a bill discount between sales. */
+export function lineTotal(
+    line: {
+        quantity: number;
+        unit_price: number;
+        discount_type?: "FLAT" | "PERCENT" | undefined;
+        discount_value?: number | undefined;
+    },
+    label: string,
+): Prisma.Decimal {
+    const gross = new Prisma.Decimal(line.quantity).times(line.unit_price);
+    const off = computeDiscount(gross, line.discount_type, line.discount_value, label);
+    return gross.minus(off).toDecimalPlaces(2);
+}
 
 /** Every line must be an item of the sale's kind, and each kind brings its own rules: QR lines are whole bottles
  * that exist sealed (they leave stock later, one scan at a time), bought stock needs a warehouse and units. */
@@ -416,18 +433,14 @@ export const SaleService = {
         return lineBase;
     },
 
-    async create(data: CreateSaleInput) {
+    /** The whole sale -- checks, rows, stock, payment, audit -- inside the caller's transaction, so a caller can
+     * save several sales (and other writes) all-or-nothing. `create` wraps it in its own. */
+    async createIn(tx: Prisma.TransactionClient, data: CreateSaleInput): Promise<SaleWithItems> {
         // Same order as purchases: each line net of its own discount, then the whole-sale discount on their sum.
-        const itemsWithTotals = data.items.map((item, i) => {
-            const gross = new Prisma.Decimal(item.quantity).times(item.unit_price);
-            const off = computeDiscount(
-                gross,
-                item.discount_type,
-                item.discount_value,
-                `Line ${i + 1}`,
-            );
-            return { ...item, total_price: gross.minus(off).toDecimalPlaces(2) };
-        });
+        const itemsWithTotals = data.items.map((item, i) => ({
+            ...item,
+            total_price: lineTotal(item, `Line ${i + 1}`),
+        }));
         const subtotal = itemsWithTotals.reduce(
             (sum, item) => sum.plus(item.total_price),
             new Prisma.Decimal(0),
@@ -447,85 +460,86 @@ export const SaleService = {
             "SALE",
         );
 
-        const save = () =>
-            prisma.$transaction(async (tx) => {
-                if (data.batch_id !== undefined) await assertBatchOpen(tx, data.batch_id);
-                await checkKind(tx, data);
-                const sale = await tx.sale.create({
-                    data: {
-                        sale_date: data.sale_date,
-                        total,
-                        // Stored as "nothing paid yet": what was paid at creation is a Payment against an
-                        // account (below), so the books and the cash position both see it.
-                        paid_amount: new Prisma.Decimal(0),
-                        due_amount: total,
-                        recorded_by_id: data.recorded_by_id,
-                        kind: data.kind,
-                        ...(data.client_key !== undefined && { client_key: data.client_key }),
-                        ...(data.kind === "STOCK" && { warehouse_id: data.warehouse_id! }),
-                        ...(data.discount_type !== undefined && {
-                            discount_type: data.discount_type,
-                            discount_value: data.discount_value!,
-                        }),
-                        ...(data.customer_id !== undefined && { customer_id: data.customer_id }),
-                        ...(data.batch_id !== undefined && { batch_id: data.batch_id }),
-                    },
-                });
+        if (data.batch_id !== undefined) await assertBatchOpen(tx, data.batch_id);
+        await checkKind(tx, data);
+        const sale = await tx.sale.create({
+            data: {
+                sale_date: data.sale_date,
+                total,
+                // Stored as "nothing paid yet": what was paid at creation is a Payment against an
+                // account (below), so the books and the cash position both see it.
+                paid_amount: new Prisma.Decimal(0),
+                due_amount: total,
+                recorded_by_id: data.recorded_by_id,
+                kind: data.kind,
+                ...(data.client_key !== undefined && { client_key: data.client_key }),
+                ...(data.kind === "STOCK" && { warehouse_id: data.warehouse_id! }),
+                ...(data.discount_type !== undefined && {
+                    discount_type: data.discount_type,
+                    discount_value: data.discount_value!,
+                }),
+                ...(data.customer_id !== undefined && { customer_id: data.customer_id }),
+                ...(data.batch_id !== undefined && { batch_id: data.batch_id }),
+            },
+        });
 
-                // What each line's stock cost, for farm profit: bought stock at its landed average (null = the item
-                // was never bought, so unknown), farm-made nothing, and QR bottles start at nothing and add their
-                // own cost as each is scanned out.
-                let costs: (Prisma.Decimal | null)[] = data.items.map(() => new Prisma.Decimal(0));
-                if (data.kind === "STOCK") {
-                    const base = await SaleService.deductStock(tx, sale.id, data);
-                    costs = await Promise.all(
-                        base.map((qty, i) => stockLineCost(data.items[i]!.item_id, qty)),
-                    );
-                }
+        // What each line's stock cost, for farm profit: bought stock at its landed average (null = the item
+        // was never bought, so unknown), farm-made nothing, and QR bottles start at nothing and add their
+        // own cost as each is scanned out.
+        let costs: (Prisma.Decimal | null)[] = data.items.map(() => new Prisma.Decimal(0));
+        if (data.kind === "STOCK") {
+            const base = await SaleService.deductStock(tx, sale.id, data);
+            costs = await Promise.all(
+                base.map((qty, i) => stockLineCost(data.items[i]!.item_id, qty)),
+            );
+        }
 
-                await tx.saleItem.createMany({
-                    data: itemsWithTotals.map((item, i) => ({
-                        sale_id: sale.id,
-                        item_id: item.item_id,
-                        quantity: item.quantity,
-                        unit: item.unit ?? null,
-                        unit_price: item.unit_price,
-                        ...(item.discount_type !== undefined && {
-                            discount_type: item.discount_type,
-                            discount_value: item.discount_value!,
-                        }),
-                        total_price: item.total_price,
-                        cost_total: costs[i] ?? null,
-                    })),
-                });
+        await tx.saleItem.createMany({
+            data: itemsWithTotals.map((item, i) => ({
+                sale_id: sale.id,
+                item_id: item.item_id,
+                quantity: item.quantity,
+                unit: item.unit ?? null,
+                unit_price: item.unit_price,
+                ...(item.discount_type !== undefined && {
+                    discount_type: item.discount_type,
+                    discount_value: item.discount_value!,
+                }),
+                total_price: item.total_price,
+                cost_total: costs[i] ?? null,
+            })),
+        });
 
-                await recordPaidAtCreate(tx, {
-                    ref_type: "SALE",
-                    ref_id: sale.id,
-                    amount: paid_amount,
-                    instrument_id: data.paid_to_instrument_id,
-                    date: data.payment_date ?? data.sale_date,
-                    actor_id: data.recorded_by_id,
-                    transaction_ref: data.payment_transaction_ref,
-                    note: data.payment_note,
-                });
+        await recordPaidAtCreate(tx, {
+            ref_type: "SALE",
+            ref_id: sale.id,
+            amount: paid_amount,
+            instrument_id: data.paid_to_instrument_id,
+            date: data.payment_date ?? data.sale_date,
+            actor_id: data.recorded_by_id,
+            transaction_ref: data.payment_transaction_ref,
+            note: data.payment_note,
+        });
 
-                await audit(tx, {
-                    table: "Sale",
-                    record_id: sale.id,
-                    action: "CREATE",
-                    actor_id: data.recorded_by_id,
-                    note: "Sale recorded",
-                    after: {
-                        total: total.toString(),
-                        paid_at_create: paid_amount.toString(),
-                        lines: data.items.length,
-                        ...(data.customer_id !== undefined && { customer_id: data.customer_id }),
-                    },
-                });
+        await audit(tx, {
+            table: "Sale",
+            record_id: sale.id,
+            action: "CREATE",
+            actor_id: data.recorded_by_id,
+            note: "Sale recorded",
+            after: {
+                total: total.toString(),
+                paid_at_create: paid_amount.toString(),
+                lines: data.items.length,
+                ...(data.customer_id !== undefined && { customer_id: data.customer_id }),
+            },
+        });
 
-                return tx.sale.findUniqueOrThrow({ where: { id: sale.id }, include });
-            });
+        return tx.sale.findUniqueOrThrow({ where: { id: sale.id }, include });
+    },
+
+    async create(data: CreateSaleInput) {
+        const save = () => prisma.$transaction((tx) => SaleService.createIn(tx, data));
         const { client_key } = data;
         try {
             return client_key === undefined
