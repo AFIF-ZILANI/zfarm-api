@@ -53,3 +53,8 @@ export const counterSaleSchema = z
     });
 
 export type CounterSaleInput = z.infer<typeof counterSaleSchema>;
+
+export const counterStockItemsQuerySchema = z.object({ warehouse_id: z.string().uuid() });
+export const counterCustomersQuerySchema = z.object({ search: z.string().trim().optional() });
+export type CounterStockItemsQuery = z.infer<typeof counterStockItemsQuerySchema>;
+export type CounterCustomersQuery = z.infer<typeof counterCustomersQuerySchema>;

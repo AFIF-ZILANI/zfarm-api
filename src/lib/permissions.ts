@@ -94,6 +94,14 @@ const RULES: Rule[] = [
     // Scanning a QR sale's bottles out: the money-free /sale-scans view, never /sales itself.
     { methods: GET, path: /^\/sale-scans(\/[^/]+)?$/, level: "manager" },
     { methods: POST, path: /^\/sale-scans\/[^/]+\/scan$/, level: "manager" },
+    // Selling at the counter from the phone: scan-first basket, customers, accounts by name, one atomic Save, and
+    // the manager's own recent sales. A narrow /counter namespace -- /sales and /payment-instruments stay admin-only.
+    {
+        methods: GET,
+        path: /^\/counter\/(units\/[^/]+|stock-items|customers|accounts|sales(\/[^/]+)?)$/,
+        level: "manager",
+    },
+    { methods: POST, path: /^\/counter\/(customers|sales)$/, level: "manager" },
     // Stock count: a manager writes off a unit that went missing.
     { methods: POST, path: /^\/stock-units\/[^/]+\/dispose$/, level: "manager" },
     // Stock count: the same fixes for many missing units in one call (it can dispose, so manager like dispose).
