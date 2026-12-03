@@ -5,7 +5,10 @@ import { unitAmount } from "@lib/coded-stock";
 import { lastPrices } from "@lib/last-price";
 import { bottleCost } from "@lib/sale-cost";
 import { getItemAvgCosts } from "@lib/stock-value";
+import { customerBalances } from "@lib/sale-money";
 import { SaleService } from "@services/sale.service";
+import { CustomerService } from "@services/customer.service";
+import type { CreateCustomerInput } from "@validators/customer.validator";
 
 /** What the phone's counter screens read. Managers see the purchase cost of what they sell (so a price isn't set
  *  below it) and nothing else new: no profit, balances or supplier data. */
@@ -37,6 +40,15 @@ export type CounterStockItem = {
     /** Landed average cost per base unit; null when the item has never been bought (unknown, not zero). */
     cost_per_base: string | null;
     last_price: LastPrice;
+};
+
+export type CounterCustomer = {
+    id: string;
+    name: string;
+    mobile: string;
+    company: string | null;
+    /** What they owe the farm now (old balance plus unpaid sales), 2 dp. */
+    owed: string;
 };
 
 const price = (p: { unit_price: { toFixed(n: number): string }; unit: string | null } | undefined): LastPrice =>
@@ -107,5 +119,59 @@ export const CounterService = {
             cost_per_base: costs.get(item.id)?.toDecimalPlaces(4).toString() ?? null,
             last_price: price(last.get(item.id)),
         }));
+    },
+
+    /** The customer picker: active customers whose name or mobile contains the search, at most 30. */
+    async customers(search?: string): Promise<CounterCustomer[]> {
+        const term = search?.trim();
+        const rows = await prisma.customers.findMany({
+            where: {
+                is_active: true,
+                ...(term && {
+                    profile: {
+                        OR: [
+                            { name: { contains: term, mode: "insensitive" } },
+                            { mobile: { contains: term } },
+                        ],
+                    },
+                }),
+            },
+            include: { profile: { select: { name: true, mobile: true } } },
+            orderBy: { profile: { name: "asc" } },
+            take: 30,
+        });
+        const owed = await customerBalances(
+            prisma,
+            rows.map((r) => r.id),
+        );
+        return rows.map((r) => ({
+            id: r.id,
+            name: r.profile.name,
+            mobile: r.profile.mobile,
+            company: r.company,
+            owed: owed.get(r.id)!.owed.toFixed(2),
+        }));
+    },
+
+    /** A new customer made at the counter: same rules as the web (name and mobile; a repeated mobile is a 409). */
+    async createCustomer(input: CreateCustomerInput): Promise<CounterCustomer> {
+        const made = await CustomerService.create(input);
+        return {
+            id: made.id,
+            name: made.profile.name,
+            mobile: made.profile.mobile,
+            company: made.company,
+            owed: "0.00",
+        };
+    },
+
+    /** Where the money can go: the farm's active accounts, by name and type only -- no numbers or balances.
+     *  Same set the web's record-sale form offers (every active account). */
+    async accounts(): Promise<{ id: string; label: string; type: string }[]> {
+        return prisma.paymentInstrument.findMany({
+            where: { is_active: true },
+            orderBy: { label: "asc" },
+            select: { id: true, label: true, type: true },
+        });
     },
 };

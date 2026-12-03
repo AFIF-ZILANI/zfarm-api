@@ -1,6 +1,7 @@
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
 import prisma from "@lib/db";
 import { sharedWarehouseId, seedStock } from "@lib/test-fixtures";
+import { cleanCustomers, makeSale } from "@lib/customer-test-fixtures";
 import { CounterService } from "./counter.service";
 
 describe("CounterService reads for the counter", () => {
@@ -179,5 +180,87 @@ describe("CounterService reads for the counter", () => {
         const ids = rows.map((r) => r.item_id);
         expect(ids).not.toContain(qr.id);
         expect(ids).not.toContain(farmMade);
+    });
+});
+
+describe("CounterService customers and accounts", () => {
+    let actor: string;
+    let alpha: string;
+    let beta: string;
+    let inactive: string;
+    let activeAccount: string;
+    let inactiveAccount: string;
+    const mobiles = { alpha: "", beta: "" };
+    const customers: string[] = [];
+    const accounts: string[] = [];
+    const tag = crypto.randomUUID().slice(0, 8);
+
+    const makeCustomerRow = async (name: string, mobile: string, is_active = true) => {
+        const profile = await prisma.profiles.create({ data: { name, mobile, role: "CUSTOMER" } });
+        const row = await prisma.customers.create({ data: { profile_id: profile.id, is_active } });
+        customers.push(row.id);
+        return row.id;
+    };
+    const rand = () => `+880${Math.floor(1e9 + Math.random() * 8e9)}`;
+
+    beforeAll(async () => {
+        actor = (await prisma.profiles.create({ data: { name: "Counter Cust", mobile: rand(), role: "ADMIN" } })).id;
+        mobiles.alpha = rand();
+        mobiles.beta = rand();
+        alpha = await makeCustomerRow(`Zed Alpha ${tag}`, mobiles.alpha);
+        beta = await makeCustomerRow(`Zed Beta ${tag}`, mobiles.beta);
+        inactive = await makeCustomerRow(`Zed Gone ${tag}`, rand(), false);
+        await makeSale(alpha, actor, 500, new Date("2026-11-20"));
+        activeAccount = (await prisma.paymentInstrument.create({ data: { type: "CASH", label: `Till ${tag}` } })).id;
+        inactiveAccount = (
+            await prisma.paymentInstrument.create({ data: { type: "CASH", label: `Old ${tag}`, is_active: false } })
+        ).id;
+        accounts.push(activeAccount, inactiveAccount);
+    });
+
+    afterAll(async () => {
+        await cleanCustomers({ customers, accounts, profiles: [actor] });
+    });
+
+    test("customers(): search by part of a name, any case, or part of a mobile", async () => {
+        expect((await CounterService.customers(`alpha ${tag}`)).map((c) => c.id)).toEqual([alpha]);
+        expect((await CounterService.customers(mobiles.beta.slice(-8))).map((c) => c.id)).toContain(beta);
+        const both = (await CounterService.customers(`zed`)).map((c) => c.id);
+        expect(both).toContain(alpha);
+        expect(both).toContain(beta);
+    });
+
+    test("customers(): an inactive customer is not offered", async () => {
+        const ids = (await CounterService.customers(`Zed Gone ${tag}`)).map((c) => c.id);
+        expect(ids).not.toContain(inactive);
+    });
+
+    test("customers(): says what each owes, and exposes only the picker's fields", async () => {
+        const [row] = await CounterService.customers(`alpha ${tag}`);
+        expect(row).toEqual({
+            id: alpha,
+            name: `Zed Alpha ${tag}`,
+            mobile: mobiles.alpha,
+            company: null,
+            owed: "500.00",
+        });
+    });
+
+    test("createCustomer(): returns the picker row owing nothing; a repeated mobile is refused", async () => {
+        const mobile = rand();
+        const made = await CounterService.createCustomer({ name: `Zed New ${tag}`, mobile });
+        customers.push(made.id);
+        expect(made).toMatchObject({ name: `Zed New ${tag}`, mobile, company: null, owed: "0.00" });
+        await expect(
+            CounterService.createCustomer({ name: "Again", mobile }),
+        ).rejects.toMatchObject({ status: 409 });
+    });
+
+    test("accounts(): active ones only, with exactly id, label and type", async () => {
+        const rows = await CounterService.accounts();
+        const mine = rows.find((r) => r.id === activeAccount);
+        expect(mine).toEqual({ id: activeAccount, label: `Till ${tag}`, type: "CASH" });
+        expect(Object.keys(mine!).sort()).toEqual(["id", "label", "type"]);
+        expect(rows.map((r) => r.id)).not.toContain(inactiveAccount);
     });
 });
