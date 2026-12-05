@@ -58,8 +58,11 @@ export const StockUnitService = {
             ...(query.purchase_item_id !== undefined && {
                 purchase_item_id: query.purchase_item_id,
             }),
-            ...(query.category !== undefined && {
-                purchase_item: { item: { category: query.category } },
+            ...((query.category !== undefined || query.item_id !== undefined) && {
+                purchase_item: {
+                    ...(query.category !== undefined && { item: { category: query.category } }),
+                    ...(query.item_id !== undefined && { item_id: query.item_id }),
+                },
             }),
             // Search by unit id (the QR payload) -- full scanned id or a fragment.
             ...(query.q !== undefined && {

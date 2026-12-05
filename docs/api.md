@@ -558,7 +558,7 @@ which action endpoint you call.
 
 | Method | Path | Status | Body / Query |
 |---|---|---|---|
-| GET | `/api/stock-units` | 200 | query: `status?`, `house_id?` |
+| GET | `/api/stock-units` | 200 | query: `status?`, `house_id?`, `category?`, `purchase_item_id?`, `item_id?` (every code of one item, all lots), `q?` |
 | GET | `/api/stock-units/:id` | 200 | — |
 | GET | `/api/stock-units/code/:code` | 200 | look up by the printed code — this is the QR-scan endpoint |
 | POST | `/api/stock-units` | 201 | `{ count: int 1-1170 }` — provisions that many blank codes, `status: UNASSIGNED` |

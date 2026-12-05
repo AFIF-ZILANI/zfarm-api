@@ -679,6 +679,16 @@ describe("StockUnitService", () => {
         expect(other.stockUnits).toHaveLength(0);
     });
 
+    test("getAll item_id lists every unit of that item, combined with category", async () => {
+        const unit = await boundUnit();
+        const { stockUnits } = await StockUnitService.getAll({ page: 1, limit: 100, item_id: itemId });
+        expect(stockUnits.some((u) => u.id === unit.id)).toBe(true);
+        expect(stockUnits.every((u) => u.purchase_item?.item_id === itemId)).toBe(true);
+        // Both filters land on purchase_item: one must not overwrite the other.
+        const wrongCategory = await StockUnitService.getAll({ page: 1, limit: 100, item_id: itemId, category: "EQUIPMENT" });
+        expect(wrongCategory.stockUnits).toHaveLength(0);
+    });
+
     test("setStatus: CONSUMED writes off the remainder and can then only be disposed; DISPOSED is final", async () => {
         const unit = await boundUnit();
         const before = await prisma.stockLedger.count({
