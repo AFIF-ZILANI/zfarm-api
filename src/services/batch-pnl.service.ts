@@ -91,6 +91,7 @@ async function statementFor(batchId: string, shared: SharedMonth[]) {
                 item_id: true,
                 base_quantity: true,
                 date: true,
+                house_id: true,
                 item: {
                     select: {
                         name: true,
@@ -159,12 +160,12 @@ async function statementFor(batchId: string, shared: SharedMonth[]) {
     const ratios = await chargeRatios(chicks.map((c) => c.purchase_id));
     for (const c of chicks) add("CHICKS", "Chicks", landedTotal(c, ratios), c.purchase.purchase_date);
     const avg = await getItemAvgCosts([...new Set(consumed.map((c) => c.item_id))]);
-    const feed: { date: Date; kg: number | null }[] = [];
+    const feed: { date: Date; kg: number | null; house_id: string }[] = [];
     for (const c of consumed) {
         const cat = c.item.category;
         if (cat === "FEED") {
             const perKg = kgPerBaseUnit(c.item.unit, c.item.itemUnits);
-            feed.push({ date: c.date, kg: perKg === null ? null : c.base_quantity.toNumber() * perKg });
+            feed.push({ date: c.date, kg: perKg === null ? null : c.base_quantity.toNumber() * perKg, house_id: c.house_id });
         }
         const cost = avg.get(c.item_id);
         if (!cost || boughtOnBatch.has(c.item_id) || isNonDepleting(cat)) continue;

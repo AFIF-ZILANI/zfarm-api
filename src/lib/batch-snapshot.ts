@@ -28,7 +28,7 @@ export type SnapshotInput = {
     deaths: { date: Date; house_id: string; count: number }[];
     sales: { date: Date; birds: number; kg: number; houses: { house_id: string; birds: number }[] }[];
     /** kg null = a feed item with no kg conversion: the total can't be known, so neither can FCR. */
-    feed: { date: Date; kg: number | null }[];
+    feed: { date: Date; kg: number | null; house_id?: string }[];
     /** The batch's own costs, dated: chicks, stock used, direct expenses, depreciation. */
     costs: { date: Date; amount: number }[];
     /** The batch's share of each month's farm-wide costs ("2026-11"), split by bird-days. */
@@ -51,9 +51,126 @@ export type Snapshot = {
     cost_per_kg: number | null;
 };
 
+/** One house's figures at its own weighing. Same formula as the batch's, on the house's share of the flock. */
+export type HouseSnapshot = {
+    house_id: string;
+    day: number;
+    avg_weight_g: number;
+    birds: number;
+    weight_kg: number;
+    gain_kg: number | null;
+    feed_kg: number | null;
+    fcr: number | null;
+    /** Birds moved in from another house since this house's previous weighing: its average weight changed
+     *  partly by mixing, not growth, so the gain between those two weighings can't be read off it. */
+    moved_in: number;
+};
+
 const r = (n: number, dp: number) => Number(n.toFixed(dp));
 
-export function batchSnapshots(b: SnapshotInput): { weighings: Snapshot[]; current: Snapshot | null } {
+/**
+ * Per-house figures, worked so a transfer can't distort them. Birds take their history with them: when
+ * 500 of house A's 2000 birds move to B, a quarter of A's feed so far, of its placement weight and of the
+ * kg it sold go with them. So every house's FCR runs from Day 1 like the batch's, nobody has to weigh on
+ * the transfer day (the birds' weight is read at B's next weighing), and the houses add up to the batch.
+ * The one assumption: the birds moved are average birds of their house.
+ */
+function houseSnapshots(b: SnapshotInput, chickKg: number | null): HouseSnapshot[] {
+    const day = (d: Date) => cycleDay(b.starting_date, d);
+    type Ledger = { birds: number; feed: number; feedKnown: boolean; start: number; sold: number };
+    const ledgers = new Map<string, Ledger>();
+    const of = (h: string) => {
+        let l = ledgers.get(h);
+        if (!l) ledgers.set(h, (l = { birds: 0, feed: 0, feedKnown: true, start: 0, sold: 0 }));
+        return l;
+    };
+
+    // Everything that changes a house's birds, in the order it happened. All of a day's events count from
+    // the next morning, like the batch's bird counts.
+    type Event = { at: Date; run: () => void };
+    const events: Event[] = [];
+    for (const m of b.moves) {
+        events.push({
+            at: m.date,
+            run: () => {
+                if (m.from && m.to) {
+                    const from = of(m.from);
+                    const to = of(m.to);
+                    const share = from.birds > m.qty ? m.qty / from.birds : 1;
+                    to.feed += from.feed * share;
+                    to.feedKnown &&= from.feedKnown;
+                    to.start += from.start * share;
+                    to.sold += from.sold * share;
+                    from.feed -= from.feed * share;
+                    from.start -= from.start * share;
+                    from.sold -= from.sold * share;
+                    from.birds -= m.qty;
+                    to.birds += m.qty;
+                } else if (m.to) {
+                    of(m.to).birds += m.qty;
+                    // Placed chicks bring their placement weight; a one-sided count fix doesn't, as for the batch.
+                    if (m.reason === "INITIAL" && chickKg !== null) of(m.to).start += m.qty * chickKg;
+                } else if (m.from) {
+                    of(m.from).birds -= m.qty;
+                }
+            },
+        });
+    }
+    for (const x of b.deaths) events.push({ at: x.date, run: () => void (of(x.house_id).birds -= x.count) });
+    for (const s of b.sales) {
+        events.push({
+            at: s.date,
+            run: () => {
+                for (const h of s.houses) {
+                    of(h.house_id).birds -= h.birds;
+                    if (s.birds > 0) of(h.house_id).sold += (s.kg * h.birds) / s.birds;
+                }
+            },
+        });
+    }
+    events.sort((x, y) => x.at.getTime() - y.at.getTime());
+
+    const weighDays = [...new Set(b.weighings.map((w) => day(w.date)))].sort((x, y) => x - y);
+    const lastWeighed = new Map<string, number>();
+    const out: HouseSnapshot[] = [];
+    let e = 0;
+    for (let d = 1; d <= (weighDays.at(-1) ?? 0); d++) {
+        // The morning of day d: snapshot the houses weighed today before today's feed and events land.
+        for (const w of b.weighings.filter((x) => day(x.date) === d)) {
+            const l = of(w.house_id);
+            if (l.birds <= 0) continue; // no birds on record here that morning (old data): nothing to weigh against
+            const since = lastWeighed.get(w.house_id) ?? 0;
+            const moved_in = b.moves
+                .filter((m) => m.from && m.to === w.house_id && day(m.date) >= since && day(m.date) < d)
+                .reduce((s, m) => s + m.qty, 0);
+            lastWeighed.set(w.house_id, d);
+            const weight = (l.birds * w.grams) / 1000 + l.sold;
+            const gain = chickKg === null ? null : weight - l.start;
+            const feed = l.feedKnown ? l.feed : null;
+            out.push({
+                house_id: w.house_id,
+                day: d,
+                avg_weight_g: r(w.grams, 1),
+                birds: l.birds,
+                weight_kg: r(weight, 3),
+                gain_kg: gain === null ? null : r(gain, 3),
+                feed_kg: feed === null ? null : r(feed, 3),
+                fcr: feed && gain !== null && gain > 0 ? r(feed / gain, 3) : null,
+                moved_in,
+            });
+        }
+        for (const f of b.feed) {
+            if (!f.house_id || day(f.date) !== d) continue;
+            const l = of(f.house_id);
+            if (f.kg === null) l.feedKnown = false;
+            else l.feed += f.kg;
+        }
+        while (e < events.length && day(events[e]!.at) <= d) events[e++]!.run();
+    }
+    return out;
+}
+
+export function batchSnapshots(b: SnapshotInput): { weighings: Snapshot[]; current: Snapshot | null; houses: HouseSnapshot[] } {
     const day = (d: Date) => cycleDay(b.starting_date, d);
     // Bird-days (for shared costs) run to the batch's end; the day arrays also reach any later-dated entry.
     const last = day(b.end_date);
@@ -154,5 +271,5 @@ export function batchSnapshots(b: SnapshotInput): { weighings: Snapshot[]; curre
         const cost = b.costs.reduce((s, c) => s + c.amount, 0) + b.shared.reduce((s, m) => s + m.amount, 0);
         current = snap(null, sold > 0 ? (kg * 1000) / sold : null, 0, kg, feedBefore(Infinity), cost);
     }
-    return { weighings, current };
+    return { weighings, current, houses: houseSnapshots(b, startKg === null || b.placed <= 0 ? null : startKg / b.placed) };
 }
