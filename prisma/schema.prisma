@@ -96,6 +96,12 @@ enum AllocationReason {
   ADJUSTMENT // correction
 }
 
+/// How a transfer's birds count in each house's weight gain and FCR; nobody weighs on the move day.
+enum TransferBaseline {
+  LAST_WEIGHING // the source house was weighed in the last 2 days: the birds moved at that average weight
+  NEXT_WEIGHING // both houses drop the days until their next weighing and restart their count from it
+}
+
 enum TimePeriods {
   MORNING
   NOON
@@ -870,6 +876,8 @@ model BatchHouseAllocation {
   to_house        Houses?          @relation("ToHouse", fields: [to_house_id], references: [id], onDelete: Restrict)
   quantity        Int // birds moved in THIS event (always positive) — stagger a multi-day shift as several rows
   reason          AllocationReason
+  /// TRANSFER only; null = not chosen (older moves, the app): last weighing when there is a recent one.
+  weight_baseline TransferBaseline?
   recorded_by_id  String
   recorded_by     Profiles         @relation(fields: [recorded_by_id], references: [id])
   occurred_at     DateTime         @default(now())

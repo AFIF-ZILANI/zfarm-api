@@ -10,6 +10,9 @@ export const createAllocationSchema = z
         // INITIAL is set internally by BatchService.create only -- not a
         // client-choosable reason here.
         reason: z.enum(["TRANSFER", "ADJUSTMENT"]),
+        // TRANSFER only: how the moved birds count in each house's gain and FCR. Left out = the default
+        // (the source house's weighing if it's 2 days old or less, else the next weighing).
+        weight_baseline: z.enum(["LAST_WEIGHING", "NEXT_WEIGHING"]).optional(),
         idempotency_key: z.string().min(1).optional(),
     })
     .refine((data) => data.from_house_id !== undefined || data.to_house_id !== undefined, {

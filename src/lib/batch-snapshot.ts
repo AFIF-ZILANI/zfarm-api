@@ -24,7 +24,8 @@ export type SnapshotInput = {
     placed: number;
     /** Birds on hand now. */
     live: number;
-    moves: { date: Date; from: string | null; to: string | null; qty: number; reason: string }[];
+    /** baseline: how a transfer's birds are counted per house (see houseSnapshots); null = not chosen. */
+    moves: { date: Date; from: string | null; to: string | null; qty: number; reason: string; baseline?: TransferBaseline | null }[];
     deaths: { date: Date; house_id: string; count: number }[];
     sales: { date: Date; birds: number; kg: number; houses: { house_id: string; birds: number }[] }[];
     /** kg null = a feed item with no kg conversion: the total can't be known, so neither can FCR. */
@@ -51,39 +52,57 @@ export type Snapshot = {
     cost_per_kg: number | null;
 };
 
-/** One house's figures at its own weighing. Same formula as the batch's, on the house's share of the flock. */
+/** One house's figures at its own weighing, on the same formula as the batch's: feed ÷ (live weight − the weight
+ *  it started from). A house starts from its chicks on Day 1, or restarts at a weighing after a move (since_day). */
 export type HouseSnapshot = {
     house_id: string;
     day: number;
     avg_weight_g: number;
     birds: number;
     weight_kg: number;
+    /** null on the weighing the house restarts from (since_day = day): that weighing is its new starting weight. */
     gain_kg: number | null;
     feed_kg: number | null;
     fcr: number | null;
+    /** The day this house's gain, feed and FCR count from. */
+    since_day: number;
     /** Birds moved in from another house since this house's previous weighing: its average weight changed
      *  partly by mixing, not growth, so the gain between those two weighings can't be read off it. */
     moved_in: number;
 };
 
+export type TransferBaseline = "LAST_WEIGHING" | "NEXT_WEIGHING";
+/** A weighing this many days old or newer can stand in for the moved birds' weight. */
+export const RECENT_WEIGHING_DAYS = 2;
+
 const r = (n: number, dp: number) => Number(n.toFixed(dp));
 
 /**
- * Per-house figures, worked so a transfer can't distort them. Birds take their history with them: when
- * 500 of house A's 2000 birds move to B, a quarter of A's feed so far, of its placement weight and of the
- * kg it sold go with them. So every house's FCR runs from Day 1 like the batch's, nobody has to weigh on
- * the transfer day (the birds' weight is read at B's next weighing), and the houses add up to the batch.
- * The one assumption: the birds moved are average birds of their house.
+ * Per-house figures. A transfer moves birds whose weight nobody took that day, so it's counted one of two ways,
+ * picked when the move is recorded:
+ *
+ *   LAST_WEIGHING  the source house was weighed in the last 2 days: the birds left at that average weight. It
+ *                  leaves the source like a sale and arrives in the new house as starting weight; both houses
+ *                  keep counting. (The day or two of growth since that weighing lands in the new house.)
+ *   NEXT_WEIGHING  both houses drop the days until their next weighing and restart their count from it.
+ *
+ * Not chosen (older moves, the app): LAST_WEIGHING when there is a recent weighing, else NEXT_WEIGHING.
  */
 function houseSnapshots(b: SnapshotInput, chickKg: number | null): HouseSnapshot[] {
     const day = (d: Date) => cycleDay(b.starting_date, d);
-    type Ledger = { birds: number; feed: number; feedKnown: boolean; start: number; sold: number };
+    type Ledger = { birds: number; feed: number; feedKnown: boolean; start: number | null; sold: number; since: number; restart: boolean };
     const ledgers = new Map<string, Ledger>();
     const of = (h: string) => {
         let l = ledgers.get(h);
-        if (!l) ledgers.set(h, (l = { birds: 0, feed: 0, feedKnown: true, start: 0, sold: 0 }));
+        if (!l) ledgers.set(h, (l = { birds: 0, feed: 0, feedKnown: true, start: 0, sold: 0, since: 1, restart: false }));
         return l;
     };
+    /** The house's latest weighing on or before day t, if recent enough to stand in for moved birds. */
+    const recentWeighing = (house: string, t: number) =>
+        b.weighings
+            .filter((w) => w.house_id === house && day(w.date) <= t && t - day(w.date) <= RECENT_WEIGHING_DAYS)
+            .sort((x, y) => x.date.getTime() - y.date.getTime())
+            .at(-1);
 
     // Everything that changes a house's birds, in the order it happened. All of a day's events count from
     // the next morning, like the batch's bird counts.
@@ -96,20 +115,25 @@ function houseSnapshots(b: SnapshotInput, chickKg: number | null): HouseSnapshot
                 if (m.from && m.to) {
                     const from = of(m.from);
                     const to = of(m.to);
-                    const share = from.birds > m.qty ? m.qty / from.birds : 1;
-                    to.feed += from.feed * share;
-                    to.feedKnown &&= from.feedKnown;
-                    to.start += from.start * share;
-                    to.sold += from.sold * share;
-                    from.feed -= from.feed * share;
-                    from.start -= from.start * share;
-                    from.sold -= from.sold * share;
+                    const t = day(m.date);
+                    const w = recentWeighing(m.from, t);
+                    if (w && (m.baseline ?? "LAST_WEIGHING") === "LAST_WEIGHING") {
+                        // A house refilled after standing empty starts over with these birds.
+                        if (to.birds <= 0) Object.assign(to, { feed: 0, feedKnown: true, start: 0, sold: 0, since: t, restart: false });
+                        const kg = (m.qty * w.grams) / 1000;
+                        from.sold += kg;
+                        if (to.start !== null) to.start += kg;
+                    } else {
+                        from.restart = true;
+                        to.restart = true;
+                    }
                     from.birds -= m.qty;
                     to.birds += m.qty;
                 } else if (m.to) {
-                    of(m.to).birds += m.qty;
+                    const l = of(m.to);
+                    l.birds += m.qty;
                     // Placed chicks bring their placement weight; a one-sided count fix doesn't, as for the batch.
-                    if (m.reason === "INITIAL" && chickKg !== null) of(m.to).start += m.qty * chickKg;
+                    if (m.reason === "INITIAL") l.start = chickKg === null || l.start === null ? null : l.start + m.qty * chickKg;
                 } else if (m.from) {
                     of(m.from).birds -= m.qty;
                 }
@@ -145,8 +169,10 @@ function houseSnapshots(b: SnapshotInput, chickKg: number | null): HouseSnapshot
                 .reduce((s, m) => s + m.qty, 0);
             lastWeighed.set(w.house_id, d);
             const weight = (l.birds * w.grams) / 1000 + l.sold;
-            const gain = chickKg === null ? null : weight - l.start;
-            const feed = l.feedKnown ? l.feed : null;
+            // Restarting: this weighing is the house's new starting weight, the days before it are dropped.
+            if (l.restart) Object.assign(l, { feed: 0, feedKnown: true, start: weight, since: d, restart: false });
+            const gain = l.start === null || l.since === d ? null : weight - l.start;
+            const feed = l.feedKnown && l.since !== d ? l.feed : null;
             out.push({
                 house_id: w.house_id,
                 day: d,
@@ -156,6 +182,7 @@ function houseSnapshots(b: SnapshotInput, chickKg: number | null): HouseSnapshot
                 gain_kg: gain === null ? null : r(gain, 3),
                 feed_kg: feed === null ? null : r(feed, 3),
                 fcr: feed && gain !== null && gain > 0 ? r(feed / gain, 3) : null,
+                since_day: l.since,
                 moved_in,
             });
         }

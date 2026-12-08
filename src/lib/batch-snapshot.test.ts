@@ -139,44 +139,57 @@ test("no Day-1 weighing: no placement weight to take off, so no FCR; cost per kg
 const feedIn = (house: string, from: number, to: number, kg: number) =>
     Array.from({ length: to - from + 1 }, (_, i) => ({ date: day(from + i), kg, house_id: house }));
 
-test("houses: moved birds take their share of feed and placement weight, and the houses add up to the batch", () => {
-    const { houses, current } = batchSnapshots({
+test("houses: a move right after a weighing carries that weight; both houses keep counting and add up to the batch", () => {
+    const input: SnapshotInput = {
         ...base,
-        moves: [...base.moves, { date: day(10), from: A, to: B, qty: 400, reason: "TRANSFER" }],
+        moves: [...base.moves, { date: day(10), from: A, to: B, qty: 400, reason: "TRANSFER", baseline: "LAST_WEIGHING" }],
         // A eats 20 kg a day through the move day, then the houses eat 12 and 8.
         feed: [...feedIn(A, 1, 10, 20), ...feedIn(A, 11, 20, 12), ...feedIn(B, 11, 20, 8)],
         weighings: [
             ...base.weighings,
+            { date: day(9), house_id: A, grams: 250 }, // the day before the move
             { date: day(15), house_id: A, grams: 500 },
             { date: day(15), house_id: B, grams: 400 },
         ],
-    });
+    };
+    const { houses, current } = batchSnapshots(input);
     const a = houses.find((h) => h.house_id === A && h.day === 15)!;
     const b = houses.find((h) => h.house_id === B && h.day === 15)!;
-    // A: 200 kg by the move, 40% leaves with the birds; then 4 days x 12 kg. 600 x 500 g, less 600 x 40 g.
-    expect(a).toMatchObject({ birds: 600, feed_kg: 168, weight_kg: 300, gain_kg: 276, fcr: Number((168 / 276).toFixed(3)), moved_in: 0 });
-    // B: 80 kg came with its birds, then 4 days x 8 kg. 400 x 400 g, less 400 x 40 g.
-    expect(b).toMatchObject({ birds: 400, feed_kg: 112, weight_kg: 160, gain_kg: 144, fcr: Number((112 / 144).toFixed(3)), moved_in: 400 });
+    // A: all its feed; the 400 birds left at 250 g = 100 kg, counted like a sale. 600 x 500 g + 100 kg − 40 kg chicks.
+    expect(a).toMatchObject({ birds: 600, feed_kg: 248, weight_kg: 400, gain_kg: 360, since_day: 1, moved_in: 0 });
+    // B: only its own feed, gain on top of the 100 kg the birds arrived at. Counting from the move.
+    expect(b).toMatchObject({ birds: 400, feed_kg: 32, weight_kg: 160, gain_kg: 60, fcr: Number((32 / 60).toFixed(3)), since_day: 10, moved_in: 400 });
     expect(a.feed_kg! + b.feed_kg!).toBe(current!.feed_kg!);
     expect(a.gain_kg! + b.gain_kg!).toBe(current!.gain_kg!);
+
+    // Picked "next weighing" instead: both houses drop the days and restart at day 15.
+    const next = batchSnapshots({ ...input, moves: [...base.moves, { ...input.moves[1]!, baseline: "NEXT_WEIGHING" }] }).houses;
+    expect(next.filter((h) => h.day === 15).map((h) => [h.since_day, h.fcr])).toEqual([[15, null], [15, null]]);
 });
 
-test("houses: birds moved the day before weighing don't make the new house's FCR jump", () => {
-    const { houses, current } = batchSnapshots({
+test("houses: moved days after the last weighing: both houses restart at their next weighing", () => {
+    const { houses } = batchSnapshots({
         ...base,
-        moves: [...base.moves, { date: day(14), from: A, to: B, qty: 500, reason: "TRANSFER" }],
-        feed: feedIn(A, 1, 20, 20), // B hasn't been fed on its own yet
+        // Asked for the last weighing, but it's Day 1, four days old: too old to stand in, so it restarts.
+        moves: [...base.moves, { date: day(5), from: A, to: B, qty: 500, reason: "TRANSFER", baseline: "LAST_WEIGHING" }],
+        feed: [...feedIn(A, 1, 5, 20), ...feedIn(A, 6, 20, 10), ...feedIn(B, 6, 20, 10)],
         weighings: [
             ...base.weighings,
-            { date: day(15), house_id: A, grams: 300 },
-            { date: day(15), house_id: B, grams: 300 },
+            { date: day(8), house_id: A, grams: 200 },
+            { date: day(8), house_id: B, grams: 180 },
+            { date: day(15), house_id: A, grams: 500 },
+            { date: day(15), house_id: B, grams: 450 },
         ],
     });
-    const b = houses.find((h) => h.house_id === B && h.day === 15)!;
-    // Half of A's 280 kg came with the birds: B's FCR is the same as A's and the batch's, not 0 or 50.
-    expect(b.feed_kg).toBe(140);
-    expect(b.fcr).toBe(current!.fcr);
-    expect(houses.find((h) => h.house_id === A && h.day === 15)!.fcr).toBe(current!.fcr);
+    // Day 8 is each house's new starting weight: nothing to show yet, B's 1-2 bags don't become an FCR.
+    expect(houses.filter((h) => h.day === 8).map((h) => [h.since_day, h.gain_kg, h.feed_kg, h.fcr])).toEqual([
+        [8, null, null, null],
+        [8, null, null, null],
+    ]);
+    // Day 15: days 8-14 only. A 500 x (500 − 200) g = 150 kg on 70 kg; B 500 x (450 − 180) g = 135 kg on 70 kg.
+    const at15 = (h: string) => houses.find((x) => x.house_id === h && x.day === 15)!;
+    expect(at15(A)).toMatchObject({ gain_kg: 150, feed_kg: 70, fcr: Number((70 / 150).toFixed(3)), since_day: 8 });
+    expect(at15(B)).toMatchObject({ gain_kg: 135, feed_kg: 70, fcr: Number((70 / 135).toFixed(3)), since_day: 8 });
 });
 
 test("houses: moved_in counts birds moved in since that house's previous weighing only", () => {

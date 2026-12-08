@@ -40,6 +40,9 @@ export const BatchHouseAllocationService = {
                         batch_id: data.batch_id,
                         quantity: data.quantity,
                         reason: data.reason,
+                        ...(data.from_house_id !== undefined &&
+                            data.to_house_id !== undefined &&
+                            data.weight_baseline !== undefined && { weight_baseline: data.weight_baseline }),
                         recorded_by_id: data.recorded_by_id,
                         idempotency_key: data.idempotency_key ?? crypto.randomUUID(),
                         ...(data.from_house_id !== undefined && {

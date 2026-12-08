@@ -120,7 +120,7 @@ async function statementFor(batchId: string, shared: SharedMonth[]) {
         }),
         prisma.batchHouseAllocation.findMany({
             where: { batch_id: batchId },
-            select: { occurred_at: true, from_house_id: true, to_house_id: true, quantity: true, reason: true },
+            select: { occurred_at: true, from_house_id: true, to_house_id: true, quantity: true, reason: true, weight_baseline: true },
         }),
         prisma.itemCategory.findMany({ select: { code: true, label: true } }),
         prisma.expenseCategoryLookup.findMany({ select: { code: true, label: true } }),
@@ -225,6 +225,7 @@ async function statementFor(batchId: string, shared: SharedMonth[]) {
             to: m.to_house_id,
             qty: m.quantity,
             reason: m.reason,
+            baseline: m.weight_baseline,
         })),
         deaths: deaths.map((d) => ({ date: d.date, house_id: d.house_id, count: d.count_died })),
         sales: sales.map((x) => ({
