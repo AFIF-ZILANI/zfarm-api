@@ -10,6 +10,7 @@ import {
     TASK_OVERDUE_GRACE_HOURS,
     SELLING_DATE_WARNING_DAYS,
     WEIGH_EVERY_DAYS,
+    PRICE_PENDING_ALERT_DAYS,
     weighingLevel,
     daysUntil,
     sellingDateLevel,
@@ -21,6 +22,7 @@ import {
     pastDailyCutoff,
 } from "@lib/alert-rules";
 import { farmDay } from "@lib/farm-day";
+import { PRICE_PENDING } from "@services/sale.service";
 import type { AuthContext } from "../types/app";
 
 const EXPIRY_WARNING_DAYS = 30;
@@ -450,6 +452,30 @@ async function checkWeighingDue(): Promise<Raised> {
     return raised;
 }
 
+/** A sale saved without its price that has waited 3+ days: someone has to agree the price and enter it.
+ *  Clears when it is priced or cancelled. Manager and admin. */
+async function checkPricePending(): Promise<Raised> {
+    const raised: Raised = new Set();
+    const now = new Date();
+    const sales = await prisma.sale.findMany({
+        where: { ...PRICE_PENDING, created_at: { lte: new Date(now.getTime() - PRICE_PENDING_ALERT_DAYS * 86_400_000) } },
+        select: { id: true, sale_date: true, customer: { select: { profile: { select: { name: true } } } } },
+    });
+    for (const s of sales) {
+        const days = daysUntil(now, s.sale_date);
+        await raise(raised, {
+            type: "SYSTEM",
+            level: "WARNING",
+            title: `Sale to ${s.customer?.profile.name ?? "a customer"} still has no price`,
+            description: `Sold ${s.sale_date.toISOString().slice(0, 10)} (${plural(days, "day")} ago): set its prices`,
+            related_id: s.id,
+            audience: AUDIENCE.MANAGER,
+            key: `PRICE_PENDING:${s.id}`,
+        });
+    }
+    return raised;
+}
+
 /** One alert per open disease case on a running batch, so everyone in the sheds knows to take care.
  *  HIGH severity is critical. Clears when the case is resolved or the batch ends. Field + admin. */
 async function checkActiveDiseases(): Promise<Raised> {
@@ -492,6 +518,7 @@ const FAMILIES: [prefix: string, check: () => Promise<Raised>][] = [
     ["SELLING_DATE:", checkSellingDates],
     ["DISEASE:", checkActiveDiseases],
     ["WEIGH_DUE:", checkWeighingDue],
+    ["PRICE_PENDING:", checkPricePending],
 ];
 
 /** Resolves ACTIVE alerts in a family that this scan no longer raised: the stock came in, the reading

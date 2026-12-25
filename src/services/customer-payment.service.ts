@@ -200,6 +200,58 @@ async function spendAdvance(
     }
 }
 
+/** Money taken with a price-later sale: the customer's advance, written exactly as Receive payment writes an
+ *  overpayment (one CustomerPayment, one CUSTOMER_ADVANCE row), so the statement, refund and remove all work. */
+export async function recordAdvanceIn(
+    tx: Tx,
+    p: {
+        customer_id: string;
+        amount: Prisma.Decimal;
+        instrument_id: string;
+        date: Date;
+        actor_id: string;
+        note: string;
+        transaction_ref?: string | undefined;
+    },
+) {
+    if (!p.amount.greaterThan(0)) return;
+    await lockCustomer(tx, p.customer_id);
+    await requireActiveAccount(tx, p.instrument_id);
+    const extra = { note: p.note, ...(p.transaction_ref !== undefined && { transaction_ref: p.transaction_ref }) };
+    const group = await tx.customerPayment.create({
+        data: {
+            customer_id: p.customer_id,
+            direction: "INCOMING",
+            amount: p.amount,
+            payment_date: p.date,
+            instrument_id: p.instrument_id,
+            recorded_by_id: p.actor_id,
+            ...extra,
+        },
+    });
+    await tx.payment.create({
+        data: {
+            amount: p.amount,
+            payment_date: p.date,
+            direction: "INCOMING",
+            ref_type: "CUSTOMER_ADVANCE",
+            ref_id: p.customer_id,
+            to_instrument_id: p.instrument_id,
+            handled_by_id: p.actor_id,
+            customer_payment_id: group.id,
+            ...extra,
+        },
+    });
+}
+
+/** A sale just priced: settle what it owes from the customer's advance, up to `due`. Returns what was used.
+ *  The caller holds the customer's lock. */
+export async function useAdvanceOnSale(tx: Tx, customer_id: string, sale_id: string, due: Prisma.Decimal) {
+    const used = Prisma.Decimal.min(await advanceHeld(tx, customer_id), due);
+    if (used.greaterThan(0)) await spendAdvance(tx, customer_id, { ref_type: "SALE", ref_id: sale_id }, used);
+    return used.greaterThan(0) ? used : D(0);
+}
+
 export const CustomerPaymentService = {
     async dues(customer_id: string) {
         const customer = await requireCustomer(prisma, customer_id);

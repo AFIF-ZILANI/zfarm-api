@@ -6,7 +6,9 @@ import { findByClientKey } from "@lib/client-key";
 import { splitBill, type BillPart } from "@lib/counter-split";
 import { handlePrismaWriteError } from "@lib/prisma-errors";
 import { saleMoney } from "@lib/sale-money";
-import { SaleService, lineTotal } from "@services/sale.service";
+import { SaleService, lineTotal, priceLaterRefusal, isPricePending } from "@services/sale.service";
+import { recordAdvanceIn } from "@services/customer-payment.service";
+import { requirePaidInstrument } from "@lib/paid-at-create";
 import { SaleScanService } from "@services/sale-scan.service";
 import type { CounterSaleInput } from "@validators/counter.validator";
 
@@ -33,12 +35,15 @@ export type CounterSaleRow = {
     status: "ACTIVE" | "CANCELLED";
     /** A QR sale with packs still to scan out. */
     waiting_scan: boolean;
+    /** Saved with lines still to price: its total is the priced lines only. */
+    price_pending: boolean;
 };
 
 export type CounterSaleDetail = CounterSaleRow & {
     discount_type: string | null;
     discount_value: string | null;
     lines: {
+        id: string;
         item_name: string;
         quantity: string;
         unit: string | null;
@@ -47,6 +52,7 @@ export type CounterSaleDetail = CounterSaleRow & {
         discount_value: string | null;
         total_price: string;
         scanned: number;
+        price_pending: boolean;
     }[];
     /** Money received on the sale, with the farm account it went into. */
     payments: { date: Date; amount: string; account: string | null }[];
@@ -156,6 +162,7 @@ async function rowsFor(sales: RowSale[]) {
             paid: money.get(s.id)!.paid.toFixed(2),
             due: money.get(s.id)!.due.toFixed(2),
             status: s.status,
+            price_pending: isPricePending(s),
             waiting_scan:
                 s.kind === "CODED" &&
                 s.status === "ACTIVE" &&
@@ -247,6 +254,8 @@ export const CounterSaleService = {
             discount_type: sale.discount_type,
             discount_value: sale.discount_value?.toFixed(2) ?? null,
             lines: sale.items.map((l) => ({
+                id: l.id,
+                price_pending: sale.status === "ACTIVE" && l.unit_price.isZero(),
                 item_name: l.item.name,
                 quantity: l.quantity.toString(),
                 unit: l.unit,
@@ -273,8 +282,20 @@ async function save(input: CounterSaleInput, actor_id: string): Promise<CounterS
     if (new Set(qr_lines.map((l) => l.item_id)).size !== qr_lines.length)
         throw AppError.badRequest("Each QR item can be on the basket once -- add its packs to one line");
 
-    const lineInput = (l: { unit_price: number; discount?: { type: "FLAT" | "PERCENT"; value: number } | undefined }) => ({
-        unit_price: l.unit_price,
+    // Price later: unpriced lines go to the sale unpriced; the money taken is the customer's advance.
+    const pending = [...qr_lines, ...stock_lines].some((l) => l.unit_price === undefined);
+    if (pending) {
+        const refusal = priceLaterRefusal({
+            customer_id: input.customer_id,
+            discount_type: input.discount?.type,
+        });
+        if (refusal) throw refusal;
+    }
+    const lineInput = (l: {
+        unit_price?: number | undefined;
+        discount?: { type: "FLAT" | "PERCENT"; value: number } | undefined;
+    }) => ({
+        ...(l.unit_price !== undefined && { unit_price: l.unit_price }),
         ...(l.discount && { discount_type: l.discount.type, discount_value: l.discount.value }),
     });
     const qrItems = qr_lines.map((l) => ({
@@ -289,14 +310,18 @@ async function save(input: CounterSaleInput, actor_id: string): Promise<CounterS
         ...lineInput(l),
     }));
     const subtotalOf = (items: typeof qrItems | typeof stockItems) =>
-        items.reduce((sum, l, i) => sum.plus(lineTotal(l, `Line ${i + 1}`)), D(0));
+        items.reduce(
+            (sum, l, i) => sum.plus(lineTotal({ ...l, unit_price: l.unit_price ?? 0 }, `Line ${i + 1}`)),
+            D(0),
+        );
     const parts: BillPart[] = [
         ...(qrItems.length ? [{ key: "CODED" as const, subtotal: subtotalOf(qrItems) }] : []),
         ...(stockItems.length ? [{ key: "STOCK" as const, subtotal: subtotalOf(stockItems) }] : []),
     ];
     const paid = D(input.paid_amount);
-    const shares = splitBill(parts, input.discount, paid);
+    const shares = splitBill(parts, input.discount, pending ? D(0) : paid);
     const total = shares.reduce((sum, s) => sum.plus(s.net), D(0));
+    if (pending) requirePaidInstrument(paid, input.paid_to_instrument_id, "paid_to_instrument_id", "SALE");
     if (paid.lessThan(total) && input.customer_id === undefined)
         throw AppError.badRequest("Choose the customer: something is still due", {
             fields: { customer_id: "Choose the customer: something is still due" },
@@ -337,6 +362,15 @@ async function save(input: CounterSaleInput, actor_id: string): Promise<CounterS
                 written.push(sale.id);
             }
         }
+        if (pending)
+            await recordAdvanceIn(tx, {
+                customer_id: input.customer_id!,
+                amount: paid,
+                instrument_id: input.paid_to_instrument_id!,
+                date: input.sale_date,
+                actor_id,
+                note: input.note ?? "Advance with a sale priced later",
+            });
         return written;
     }, { timeout: 30_000 + bottleIds.length * 3_000 }); // ponytail: ~10 queries a bottle, done one by one
     return resultFor(ids);

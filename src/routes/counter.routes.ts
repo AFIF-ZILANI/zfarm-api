@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { zValidatorRfc7807 } from "@lib/validator";
 import { CounterController } from "@controllers/counter.controller";
 import { createCustomerSchema } from "@validators/customer.validator";
+import { setSalePricesSchema } from "@validators/sale.validator";
 import {
     counterCustomersQuerySchema,
     counterSaleSchema,
@@ -32,3 +33,8 @@ counterRoutes.get("/accounts", CounterController.accounts);
 counterRoutes.post("/sales", zValidatorRfc7807("json", counterSaleSchema), CounterController.createSale);
 counterRoutes.get("/sales", CounterController.recentSales);
 counterRoutes.get("/sales/:id", CounterController.saleDetail);
+counterRoutes.patch(
+    "/sales/:id/prices",
+    zValidatorRfc7807("json", setSalePricesSchema),
+    CounterController.setPrices,
+);

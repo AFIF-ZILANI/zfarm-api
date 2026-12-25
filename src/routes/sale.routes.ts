@@ -6,6 +6,7 @@ import {
     listSalesQuerySchema,
     salesSummaryQuerySchema,
     sellableQuerySchema,
+    setSalePricesSchema,
 } from "@validators/sale.validator";
 import { cancelSaleSchema, createSaleReturnSchema } from "@validators/sale-return.validator";
 
@@ -29,5 +30,10 @@ saleRoutes.post(
     "/:id/returns",
     zValidatorRfc7807("json", createSaleReturnSchema),
     SaleController.createReturn,
+);
+saleRoutes.patch(
+    "/:id/prices",
+    zValidatorRfc7807("json", setSalePricesSchema),
+    SaleController.setPrices,
 );
 saleRoutes.post("/:id/cancel", zValidatorRfc7807("json", cancelSaleSchema), SaleController.cancel);

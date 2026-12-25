@@ -1,9 +1,14 @@
 import { z } from "zod";
 import { unitSchema } from "@lib/enums";
 import { discountTypeSchema } from "@lib/discount";
+import { noDiscountWithoutPrice as lineRule, noDiscountWithoutPriceMessage } from "@validators/sale.validator";
+
+const noDiscountWithoutPrice = (l: { unit_price?: number | undefined; discount?: unknown }) =>
+    lineRule({ unit_price: l.unit_price, discount_type: l.discount });
 
 const discount = z.object({ type: discountTypeSchema, value: z.coerce.number().nonnegative() });
-const unitPrice = z.coerce.number().positive("Unit price must be positive");
+// Left out = "price later": set on the sale afterwards (PATCH /counter/sales/:id/prices).
+const unitPrice = z.coerce.number().positive("Unit price must be positive").optional();
 
 /** Save on the counter: everything the phone's basket holds, in one request. One QR line per item (the phone
  *  groups scanned bottles by item); each scanned bottle is named so it can be checked and taken out. */
@@ -22,7 +27,7 @@ export const counterSaleSchema = z
                     unit_price: unitPrice,
                     discount: discount.optional(),
                     stock_unit_ids: z.array(z.string().uuid()).min(1),
-                }),
+                }).refine(noDiscountWithoutPrice, noDiscountWithoutPriceMessage),
             )
             .default([]),
         stock_lines: z
@@ -33,7 +38,7 @@ export const counterSaleSchema = z
                     quantity: z.coerce.number().positive("Quantity must be positive"),
                     unit_price: unitPrice,
                     discount: discount.optional(),
-                }),
+                }).refine(noDiscountWithoutPrice, noDiscountWithoutPriceMessage),
             )
             .default([]),
         // On the whole bill, after each line's own.
