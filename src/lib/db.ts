@@ -19,6 +19,9 @@ const prisma =
         // Same for Employees.religion: sensitive, and only the single-employee reads and the bonus
         // proposal have a reason to see it (they ask for it explicitly).
         omit: { profiles: { password_hash: true }, employees: { religion: true } },
+        // Prisma's 5 s default is ~25 round trips to prod's DB: a 3-bottle counter sale ran past it and
+        // was thrown away as a 503 (2026-12-10). Long writes that need more pass their own timeout.
+        transactionOptions: { timeout: 30_000, maxWait: 10_000 },
     });
 
 if (env.NODE_ENV !== "production") globalForPrisma.prisma = prisma;

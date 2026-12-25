@@ -338,6 +338,6 @@ async function save(input: CounterSaleInput, actor_id: string): Promise<CounterS
             }
         }
         return written;
-    });
+    }, { timeout: 30_000 + bottleIds.length * 3_000 }); // ponytail: ~10 queries a bottle, done one by one
     return resultFor(ids);
 }
