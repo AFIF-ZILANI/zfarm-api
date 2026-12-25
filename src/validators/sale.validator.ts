@@ -3,6 +3,14 @@ import { paginationQuerySchema } from "@lib/pagination";
 import { unitSchema, resourceCategorySchema } from "@lib/enums";
 import { discountFields, discountRefine, discountRefineMessage } from "@lib/discount";
 
+/** A line saved without a price can't carry a discount: there is nothing yet to take it off. */
+export const noDiscountWithoutPrice = (l: { unit_price?: number | undefined; discount_type?: unknown }) =>
+    l.unit_price !== undefined || l.discount_type === undefined;
+export const noDiscountWithoutPriceMessage = {
+    message: "Set the price before a discount on this line",
+    path: ["discount_value"],
+};
+
 const saleItemInput = z
     .object({
         item_id: z.string().uuid(),
@@ -10,10 +18,12 @@ const saleItemInput = z
         // Required except on QR (CODED) lines, where quantity is a count of packs and the unit only names the
         // pack (Bottle, Pouch) -- each scanned pack carries its own size.
         unit: unitSchema.optional(),
-        unit_price: z.coerce.number().positive("Unit price must be positive"),
+        // Left out = "price later" (docs/superpowers/specs/2026-12-25-price-later-sales-design.md).
+        unit_price: z.coerce.number().positive("Unit price must be positive").optional(),
         ...discountFields,
     })
-    .refine(discountRefine, discountRefineMessage);
+    .refine(discountRefine, discountRefineMessage)
+    .refine(noDiscountWithoutPrice, noDiscountWithoutPriceMessage);
 
 export const saleKindSchema = z.enum(["CODED", "STOCK", "FARM_MADE"]);
 
@@ -64,6 +74,7 @@ export const sellableQuerySchema = z
 /** The list's status filter. Money statuses read the sale as lib/sale-money.ts does (true paid and due, net of
  * returns); a sale returned in full is none of UNPAID / PART_PAID / PAID. WAITING_SCAN = QR sales with packs still to scan. */
 export const saleListStatusSchema = z.enum([
+    "PRICE_PENDING",
     "UNPAID",
     "PART_PAID",
     "PAID",
@@ -76,6 +87,25 @@ export const saleListStatusSchema = z.enum([
 export const listSalesQuerySchema = paginationQuerySchema
     .extend(salesSummaryQuerySchema.shape)
     .extend({ status: saleListStatusSchema.optional() });
+
+/** Pricing a price-later sale: every unpriced line at once, and the bill discount if any. */
+export const setSalePricesSchema = z
+    .object({
+        lines: z
+            .array(
+                z
+                    .object({
+                        id: z.string().uuid(),
+                        unit_price: z.coerce.number().positive("Unit price must be positive"),
+                        ...discountFields,
+                    })
+                    .refine(discountRefine, discountRefineMessage),
+            )
+            .min(1, "Set at least one price"),
+        ...discountFields,
+    })
+    .refine(discountRefine, discountRefineMessage);
+export type SetSalePricesInput = z.infer<typeof setSalePricesSchema>;
 
 export type CreateSaleInput = z.infer<typeof createSaleSchema> & { recorded_by_id: string };
 export type ListSalesQuery = z.infer<typeof listSalesQuerySchema>;

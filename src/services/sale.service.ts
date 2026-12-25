@@ -15,12 +15,37 @@ import { computeDiscount } from "@lib/discount";
 import { saleMoney, moneyFields } from "@lib/sale-money";
 import { stockLineCost } from "@lib/sale-cost";
 import { SaleScanService, soldBottles } from "@services/sale-scan.service";
+import { lockCustomer, recordAdvanceIn, useAdvanceOnSale } from "@services/customer-payment.service";
+import { lockBills } from "@services/supplier-payment.service";
 import type {
     CreateSaleInput,
     ListSalesQuery,
     SalesSummaryQuery,
     SellableQuery,
+    SetSalePricesInput,
 } from "@validators/sale.validator";
+
+/**
+ * Price-later sales (docs/superpowers/specs/2026-12-25-price-later-sales-design.md). A line saved without a price
+ * is stored at unit_price 0 -- a real price is always positive, so 0 can only mean "not priced yet". These are the
+ * only places that rely on it.
+ */
+export const PRICE_PENDING = { status: "ACTIVE", items: { some: { unit_price: 0 } } } satisfies Prisma.SaleWhereInput;
+export const isPricePending = (s: { status: string; items: { unit_price: Prisma.Decimal }[] }) =>
+    s.status === "ACTIVE" && s.items.some((l) => l.unit_price.isZero());
+
+/** Why a sale with unpriced lines can't be saved this way, or nothing. */
+export function priceLaterRefusal(d: { customer_id?: string | undefined; discount_type?: string | undefined }) {
+    if (d.customer_id === undefined)
+        return AppError.badRequest("Choose the customer: a sale priced later is owed by someone", {
+            fields: { customer_id: "Choose the customer" },
+        });
+    if (d.discount_type !== undefined)
+        return AppError.badRequest("Add the bill discount when you set the prices", {
+            fields: { discount_value: "Add it when you set the prices" },
+        });
+    return null;
+}
 
 const include = { items: { include: { item: true } }, customer: true } as const;
 type SaleWithItems = Prisma.SaleGetPayload<{ include: typeof include }>;
@@ -134,12 +159,14 @@ async function listWhere(query: ListSalesQuery): Promise<Prisma.SaleWhereInput> 
     const { status } = query;
     if (status === undefined) return where;
     if (status === "CANCELLED") return { ...where, status: "CANCELLED" };
+    if (status === "PRICE_PENDING") return { AND: [where, PRICE_PENDING] };
     if (status === "WAITING_SCAN") {
         const waiting = await SaleScanService.waiting();
         return { ...where, id: { in: waiting.map((s) => s.id) } };
     }
+    // A sale waiting for its price owes an amount nobody knows yet: none of paid / part paid / unpaid.
     const open = await prisma.sale.findMany({
-        where: { ...where, status: "ACTIVE" },
+        where: { ...where, status: "ACTIVE", NOT: { items: { some: { unit_price: 0 } } } },
         select: { id: true, total: true, returned_total: true },
     });
     const money = await saleMoney(
@@ -170,7 +197,8 @@ async function scannedByLine(lineIds: string[]) {
     return new Map(counts.map((c) => [c.sale_item_id, c._count._all]));
 }
 
-// Sale/SaleItem are append-only, same as Purchase/PurchaseItem -- no update.
+// Sale/SaleItem are append-only, same as Purchase/PurchaseItem -- no update, except setPrices filling in the
+// lines saved without a price.
 export const SaleService = {
     async getAll(query: ListSalesQuery) {
         const where = await listWhere(query);
@@ -194,6 +222,7 @@ export const SaleService = {
             sales: sales.map((s) => ({
                 ...s,
                 ...moneyFields(paid, s.id),
+                price_pending: isPricePending(s),
                 // QR sales only: how many bottles the sale needs and how many have been scanned out so far.
                 scan:
                     s.kind === "CODED"
@@ -317,7 +346,12 @@ export const SaleService = {
         return {
             ...sale,
             ...moneyFields(paid, id),
-            items: sale.items.map((l) => ({ ...l, scanned: scanned.get(l.id) ?? 0 })),
+            price_pending: isPricePending(sale),
+            items: sale.items.map((l) => ({
+                ...l,
+                scanned: scanned.get(l.id) ?? 0,
+                price_pending: sale.status === "ACTIVE" && l.unit_price.isZero(),
+            })),
             bottles: sale.kind === "CODED" ? await soldBottles(lineIds) : [],
             payments: payments.map((p) => ({
                 id: p.id,
@@ -436,10 +470,17 @@ export const SaleService = {
     /** The whole sale -- checks, rows, stock, payment, audit -- inside the caller's transaction, so a caller can
      * save several sales (and other writes) all-or-nothing. `create` wraps it in its own. */
     async createIn(tx: Prisma.TransactionClient, data: CreateSaleInput): Promise<SaleWithItems> {
+        // Unpriced lines ("price later") count as 0 until the sale is priced.
+        const pending = data.items.some((item) => item.unit_price === undefined);
+        if (pending) {
+            const refusal = priceLaterRefusal(data);
+            if (refusal) throw refusal;
+        }
         // Same order as purchases: each line net of its own discount, then the whole-sale discount on their sum.
         const itemsWithTotals = data.items.map((item, i) => ({
             ...item,
-            total_price: lineTotal(item, `Line ${i + 1}`),
+            unit_price: item.unit_price ?? 0,
+            total_price: lineTotal({ ...item, unit_price: item.unit_price ?? 0 }, `Line ${i + 1}`),
         }));
         const subtotal = itemsWithTotals.reduce(
             (sum, item) => sum.plus(item.total_price),
@@ -450,7 +491,8 @@ export const SaleService = {
             .minus(computeDiscount(subtotal, data.discount_type, data.discount_value, "Sale"))
             .toDecimalPlaces(2);
         const paid_amount = new Prisma.Decimal(data.paid_amount);
-        if (total.minus(paid_amount).isNegative()) {
+        // Money with a price-later sale is the customer's advance, not a payment on an unknown total.
+        if (!pending && total.minus(paid_amount).isNegative()) {
             throw AppError.badRequest("paid_amount cannot exceed the sale total");
         }
         requirePaidInstrument(
@@ -510,7 +552,17 @@ export const SaleService = {
             })),
         });
 
-        await recordPaidAtCreate(tx, {
+        if (pending)
+            await recordAdvanceIn(tx, {
+                customer_id: data.customer_id!,
+                amount: paid_amount,
+                instrument_id: data.paid_to_instrument_id!,
+                date: data.payment_date ?? data.sale_date,
+                actor_id: data.recorded_by_id,
+                note: data.payment_note ?? "Advance with a sale priced later",
+                transaction_ref: data.payment_transaction_ref,
+            });
+        else await recordPaidAtCreate(tx, {
             ref_type: "SALE",
             ref_id: sale.id,
             amount: paid_amount,
@@ -530,12 +582,90 @@ export const SaleService = {
             after: {
                 total: total.toString(),
                 paid_at_create: paid_amount.toString(),
+                ...(pending && { price_pending: true }),
                 lines: data.items.length,
                 ...(data.customer_id !== undefined && { customer_id: data.customer_id }),
             },
         });
 
         return tx.sale.findUniqueOrThrow({ where: { id: sale.id }, include });
+    },
+
+    /** Price a price-later sale: every unpriced line at once (plus the bill discount), totals worked out again,
+     *  then the customer's advance used on it. `own` limits it to sales that person recorded (the manager's phone). */
+    async setPrices(id: string, input: SetSalePricesInput, actor_id: string, own?: string) {
+        const used = await prisma.$transaction(async (tx) => {
+            const head = await tx.sale.findFirst({
+                where: { id, ...(own !== undefined && { recorded_by_id: own }) },
+                select: { customer_id: true },
+            });
+            if (!head) throw AppError.notFound("Sale");
+            // Customer lock before the sale's, like every customer-money write.
+            if (head.customer_id) await lockCustomer(tx, head.customer_id);
+            await lockBills(tx, [id]);
+            const sale = await tx.sale.findUniqueOrThrow({
+                where: { id },
+                include: { items: { include: { item: { select: { name: true } } } } },
+            });
+            if (sale.status === "CANCELLED") throw AppError.conflict("This sale is cancelled");
+            const unpriced = sale.items.filter((l) => l.unit_price.isZero());
+            if (unpriced.length === 0) throw AppError.conflict("This sale already has its prices");
+            if (sale.batch_id) await assertBatchOpen(tx, sale.batch_id);
+            const asked = new Map(input.lines.map((l) => [l.id, l]));
+            for (const l of input.lines)
+                if (!unpriced.some((u) => u.id === l.id))
+                    throw AppError.badRequest("Only the lines waiting for a price can be priced here");
+            const missing = unpriced.filter((l) => !asked.has(l.id));
+            if (missing.length)
+                throw AppError.badRequest(`Set a price for ${missing.map((l) => l.item.name).join(", ")}`);
+
+            const lines = sale.items.map((l, i) => {
+                const a = asked.get(l.id);
+                if (!a) return { id: l.id, total_price: l.total_price, changed: false as const };
+                const total_price = lineTotal(
+                    { quantity: l.quantity.toNumber(), ...a },
+                    `${l.item.name} (line ${i + 1})`,
+                );
+                return { id: l.id, total_price, changed: true as const, a };
+            });
+            for (const l of lines)
+                if (l.changed)
+                    await tx.saleItem.update({
+                        where: { id: l.id },
+                        data: {
+                            unit_price: l.a.unit_price,
+                            discount_type: l.a.discount_type ?? null,
+                            discount_value: l.a.discount_value ?? null,
+                            total_price: l.total_price,
+                        },
+                    });
+            const subtotal = lines.reduce((sum, l) => sum.plus(l.total_price), new Prisma.Decimal(0));
+            const total = subtotal
+                .minus(computeDiscount(subtotal, input.discount_type, input.discount_value, "Sale"))
+                .toDecimalPlaces(2);
+            await tx.sale.update({
+                where: { id },
+                data: {
+                    total,
+                    due_amount: total.minus(sale.paid_amount),
+                    discount_type: input.discount_type ?? null,
+                    discount_value: input.discount_value ?? null,
+                },
+            });
+            const due = (await saleMoney(tx, [id])).get(id)!.due;
+            const used = head.customer_id ? await useAdvanceOnSale(tx, head.customer_id, id, due) : new Prisma.Decimal(0);
+            await audit(tx, {
+                table: "Sale",
+                record_id: id,
+                action: "UPDATE",
+                actor_id,
+                note: "Prices set",
+                before: { total: sale.total.toString(), unpriced: unpriced.length },
+                after: { total: total.toString(), advance_used: used.toFixed(2) },
+            });
+            return used;
+        });
+        return { sale: await SaleService.getById(id), advance_used: used.toFixed(2) };
     },
 
     async create(data: CreateSaleInput) {

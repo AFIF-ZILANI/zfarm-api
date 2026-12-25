@@ -102,6 +102,8 @@ const RULES: Rule[] = [
         level: "manager",
     },
     { methods: POST, path: /^\/counter\/(customers|sales)$/, level: "manager" },
+    // Pricing one of their own price-later sales (the service checks it is theirs).
+    { methods: ["PATCH"], path: /^\/counter\/sales\/[^/]+\/prices$/, level: "manager" },
     // Stock count: a manager writes off a unit that went missing.
     { methods: POST, path: /^\/stock-units\/[^/]+\/dispose$/, level: "manager" },
     // Stock count: the same fixes for many missing units in one call (it can dispose, so manager like dispose).

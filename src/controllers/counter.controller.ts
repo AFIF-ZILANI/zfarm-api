@@ -5,6 +5,8 @@ import { sendSuccess } from "@lib/response";
 import { getValid } from "@lib/valid";
 import { CounterService } from "@services/counter.service";
 import { CounterSaleService } from "@services/counter-sale.service";
+import { SaleService } from "@services/sale.service";
+import type { SetSalePricesInput } from "@validators/sale.validator";
 import type { CreateCustomerInput } from "@validators/customer.validator";
 import type {
     CounterCustomersQuery,
@@ -54,6 +56,20 @@ export const CounterController = {
                 await getActorId(c),
             );
             return sendSuccess(c, result, "Sale saved", 201);
+        });
+    },
+
+    /** A manager prices one of their own price-later sales. */
+    async setPrices(c: Context) {
+        return withHandler(c, async () => {
+            const actor = await getActorId(c);
+            const result = await SaleService.setPrices(
+                c.req.param("id") ?? "",
+                getValid<SetSalePricesInput>(c, "json"),
+                actor,
+                actor,
+            );
+            return sendSuccess(c, result, "Prices set");
         });
     },
 

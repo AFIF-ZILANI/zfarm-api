@@ -106,6 +106,9 @@ async function returnInTx(
     });
     if (sale.status === "CANCELLED")
         throw AppError.conflict("This sale is cancelled -- nothing more can come back");
+    // A return gives back what the items sold for: unknown until the sale is priced. Cancelling is still fine.
+    if (!cancel && sale.items.some((l) => l.unit_price.isZero()))
+        throw AppError.conflict("Set this sale's prices first -- a return gives back what the items sold for");
     // Farm days, so a sale entered with a time and a return dated that day still agree.
     if (farmDay(input.return_date) < farmDay(sale.sale_date))
         throw AppError.badRequest("A return can't be dated before the sale", {

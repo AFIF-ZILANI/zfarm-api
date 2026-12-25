@@ -7,6 +7,7 @@ import { SaleService } from "@services/sale.service";
 import { SaleReturnService } from "@services/sale-return.service";
 import type { CancelSaleInput, CreateSaleReturnInput } from "@validators/sale-return.validator";
 import type {
+    SetSalePricesInput,
     CreateSaleInput,
     ListSalesQuery,
     SalesSummaryQuery,
@@ -74,6 +75,17 @@ export const SaleController = {
                 await getActorId(c),
             );
             return sendSuccess(c, saleReturn, "Sale cancelled", 201);
+        });
+    },
+
+    async setPrices(c: Context) {
+        return withHandler(c, async () => {
+            const result = await SaleService.setPrices(
+                c.req.param("id") ?? "",
+                getValid<SetSalePricesInput>(c, "json"),
+                await getActorId(c),
+            );
+            return sendSuccess(c, result, "Prices set");
         });
     },
 };

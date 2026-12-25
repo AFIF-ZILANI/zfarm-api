@@ -54,6 +54,10 @@ export function sellingDateLevel(daysLeft: number): "INFO" | "WARNING" | null {
     return null;
 }
 
+// ── Price-later sales ────────────────────────────────────────────────────────
+/** A sale saved without its price is flagged once it has waited this many farm days (owner's choice). */
+export const PRICE_PENDING_ALERT_DAYS = 3;
+
 // ── Weighing ─────────────────────────────────────────────────────────────────
 /** Every batch is weighed every 8 days. Counted from its latest weight record (the Day-1 start weight
  *  is the first), so a day logged late just moves the next one. */
