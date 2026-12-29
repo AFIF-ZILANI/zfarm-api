@@ -1,5 +1,6 @@
 import prisma from "@lib/db";
 import { AppError } from "@lib/app-error";
+import { log } from "@lib/logger";
 import { toSkipTake, buildMeta } from "@lib/pagination";
 import type { NotificationDraft } from "@lib/notification-messages";
 import type { ListNotificationsQuery } from "@validators/notification.validator";
@@ -22,7 +23,7 @@ export const NotificationService = {
                 },
             });
         } catch (err) {
-            console.error("[notifications] could not save", draft.kind, err);
+            log.error("[notifications] could not save", { kind: draft.kind, err });
         }
     },
 
@@ -40,7 +41,7 @@ export const NotificationService = {
             if (!employee || employee.profile_id === exceptProfileId) return;
             await this.notify(employee.profile_id, draft);
         } catch (err) {
-            console.error("[notifications] could not address", draft.kind, err);
+            log.error("[notifications] could not address", { kind: draft.kind, err });
         }
     },
 

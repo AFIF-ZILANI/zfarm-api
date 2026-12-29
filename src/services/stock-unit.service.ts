@@ -1,6 +1,7 @@
 import prisma from "@lib/db";
 import { Prisma } from "../../prisma/generated/prisma/client";
 import { AppError } from "@lib/app-error";
+import { log } from "@lib/logger";
 import { handlePrismaWriteError } from "@lib/prisma-errors";
 import { toSkipTake, buildMeta } from "@lib/pagination";
 import { assertHouseActive } from "@lib/active-guards";
@@ -457,7 +458,7 @@ function failedUnit(id: string, err: unknown): BulkUnitResult {
         e = converted;
     }
     if (e instanceof AppError) return { id, ok: false, status: e.status, message: e.message };
-    console.error("[stock-unit bulk]", id, e);
+    log.error("[stock-unit bulk] unit failed", { stock_unit_id: id, err: e });
     return { id, ok: false, status: 500, message: "Something went wrong" };
 }
 

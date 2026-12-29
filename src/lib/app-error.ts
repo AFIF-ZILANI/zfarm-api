@@ -7,7 +7,7 @@
  * `instance` is a URI reference identifying the specific occurrence.
  */
 
-export type ErrorStatus = 400 | 401 | 403 | 404 | 409 | 422 | 429 | 500 | 503;
+export type ErrorStatus = 400 | 401 | 403 | 404 | 409 | 422 | 429 | 500 | 503 | 504;
 
 /** RFC 7807 Problem Details object */
 export type ProblemDetails = {
@@ -46,6 +46,7 @@ const ERROR_TYPES: Record<ErrorStatus, { type: string; title: string }> = {
     429: { type: "https://api.bhaze.dev/errors/rate-limited", title: "Too Many Requests" },
     500: { type: "https://api.bhaze.dev/errors/internal", title: "Internal Server Error" },
     503: { type: "https://api.bhaze.dev/errors/unavailable", title: "Service Unavailable" },
+    504: { type: "https://api.bhaze.dev/errors/timeout", title: "Gateway Timeout" },
 };
 
 export class AppError extends Error {

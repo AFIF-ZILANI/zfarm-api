@@ -1,5 +1,6 @@
 import type { Context } from "hono";
 import { AppError } from "./app-error";
+import { log } from "./logger";
 import type { ErrorStatus, ProblemDetails } from "./app-error";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 
@@ -60,6 +61,8 @@ export const sendNoContent = (): Response => new Response(null, { status: 204 })
  *   // → caught by withHandler → sendError(c, err)
  */
 export const sendError = (c: Context, error: AppError): Response => {
+    // The one place every error response passes through: a 5xx always leaves its reason in the log.
+    if (error.status >= 500) log.error("request failed", { status: error.status, err: error });
     const body = error.toProblemDetails();
     return c.json(body, error.status as ContentfulStatusCode);
 };

@@ -1,6 +1,7 @@
 import prisma from "@lib/db";
 import { Prisma } from "../../prisma/generated/prisma/client";
 import { AppError } from "@lib/app-error";
+import { log } from "@lib/logger";
 import { handlePrismaWriteError } from "@lib/prisma-errors";
 import { toSkipTake, buildMeta } from "@lib/pagination";
 import type { CreateAlertInput, ListAlertsQuery } from "@validators/alert.validator";
@@ -621,7 +622,7 @@ export const AlertService = {
                     try {
                         return [check, await check()] as const;
                     } catch (err) {
-                        console.error("[alerts] check failed", err);
+                        log.error("[alerts] check failed", { err });
                         return [check, null] as const;
                     }
                 }),

@@ -15,6 +15,7 @@ export type AuthContext = {
  * identity a phone proved. `auth` is set by authenticate on everything else. */
 export type AppEnv = Env & {
     Variables: {
+        requestId?: string;
         device?: DeviceContext;
         auth?: AuthContext;
     };

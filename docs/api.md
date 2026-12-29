@@ -94,6 +94,7 @@ before parsing the body, or catch the parse failure.
 | 409 | Duplicate unique field, invalid state transition, or a business-rule conflict (oversell, insufficient balance, already-in-that-state) | RFC 7807 |
 | 429 | Rate limit exceeded (see §1.5) — **not RFC 7807**, plain text | plain text |
 | 500 | Unhandled exception — shouldn't happen for any documented flow; report as a bug | RFC 7807 |
+| 503 | The database took too long and nothing was saved, or `GET /health` could not reach it | RFC 7807 |
 | 504 | Request exceeded `TIMEOUT_MS` (30s default) | RFC 7807 |
 
 **Also used**: 401 (no session, or an invalid or expired one; §1.6) and 403 (the signed-in
@@ -102,6 +103,10 @@ what), both RFC 7807. 204 is returned only by `DELETE /api/batch-vaccine-schedul
 every other delete returns `200` with `data: null`.
 
 **Not used**: 422. The `AppError.unprocessable` factory exists, but nothing throws it.
+
+Every response carries an `X-Request-Id` header (a caller's own is kept if it sends one).
+The server's log lines for that request have the same `request_id`, so it is the thing to
+quote when reporting a failure.
 
 ### 1.4 Endpoints that return 201 (everything else returns 200)
 

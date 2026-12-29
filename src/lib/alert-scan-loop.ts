@@ -1,4 +1,5 @@
 import env from "@config/env";
+import { log } from "@lib/logger";
 import { AlertService } from "@services/alert.service";
 import { BatchService } from "@services/batch.service";
 
@@ -17,7 +18,7 @@ import { BatchService } from "@services/batch.service";
 export function startAlertScanLoop() {
     const intervalMs = env.ALERT_SCAN_INTERVAL_MS;
     if (intervalMs <= 0) {
-        console.log("[alerts] periodic scan disabled (ALERT_SCAN_INTERVAL_MS=0)");
+        log.info("[alerts] periodic scan disabled (ALERT_SCAN_INTERVAL_MS=0)");
         return;
     }
 
@@ -31,14 +32,14 @@ export function startAlertScanLoop() {
         } catch (err) {
             // Never let a failed scan take the server down -- it is a background
             // reminder, not part of serving a request.
-            console.error("[alerts] scan failed", err);
+            log.error("[alerts] scan failed", { err });
         }
         // Same timer: sold batches whose settlement window has passed become final.
         try {
             const n = await BatchService.finalizeDue();
-            if (n > 0) console.log(`[batches] finalised ${n} batch(es) past their settlement window`);
+            if (n > 0) log.info(`[batches] finalised ${n} batch(es) past their settlement window`);
         } catch (err) {
-            console.error("[batches] finalize scan failed", err);
+            log.error("[batches] finalize scan failed", { err });
         } finally {
             running = false;
         }
@@ -53,5 +54,5 @@ export function startAlertScanLoop() {
         intervalMs < 60_000
             ? `${Math.round(intervalMs / 1000)}s`
             : `${Math.round(intervalMs / 60_000)} min`;
-    console.log(`[alerts] periodic scan every ${every}`);
+    log.info(`[alerts] periodic scan every ${every}`);
 }
