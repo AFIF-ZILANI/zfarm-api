@@ -233,6 +233,8 @@ Production runs `bun index.ts` as a systemd service on a Linux VM, behind Caddy 
 2. **Ship the code.** Copy the tree to the server (excluding `node_modules`, `.env` and `.git`), and `bun install` if dependencies changed.
 3. **Restart the service** and check `GET /health`.
 
+**Logs** are one JSON object per line in the journal. To follow one failed request, take the `X-Request-Id` from its response: `journalctl -u fms-api -o cat | grep <id>`. Log ids only, never bodies, names or phone numbers.
+
 Production `.env` lives only on the server: set `NODE_ENV=production`, `TRUST_PROXY=true` (Caddy overwrites `X-Forwarded-For`), its own `SESSION_SECRET`, and `ALLOWED_ORIGINS` set to the dashboard's URL.
 
 ## Documentation

@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
-import { logger } from "hono/logger";
+import { contextStorage } from "hono/context-storage";
+import { requestId } from "hono/request-id";
 import { secureHeaders } from "hono/secure-headers";
 import { timeout } from "hono/timeout";
 import { rateLimiter } from "hono-rate-limiter";
@@ -13,6 +14,8 @@ import type { Context } from "hono";
 import { appRoutes } from "./routes/index";
 import { authenticate } from "./middlewares/authenticate";
 import { authorize } from "./middlewares/authorize";
+import { requestLog } from "./middlewares/request-log";
+import prisma from "./lib/db";
 import type { AppEnv } from "./types/app";
 import { sendError, sendErrorRaw } from "./lib/response";
 import { AppError } from "./lib/app-error";
@@ -23,6 +26,10 @@ export const app = new Hono<AppEnv>();
 
 const isDev = env.NODE_ENV === "development";
 const allowedOrigins = env.ALLOWED_ORIGINS.split(",");
+
+// --- Request id + logging ---
+// First, so rejected requests (rate limit, CSRF, timeout) are logged too.
+app.use("*", contextStorage(), requestId(), requestLog);
 
 // --- Security Headers ---
 app.use(
@@ -97,11 +104,24 @@ app.use(
     }),
 );
 
-// --- Logging ---
-app.use("*", logger());
-
 // --- Public routes (no auth required) ---
-app.get("/health", (c) => c.json({ status: "ok", timestamp: new Date().toISOString() }));
+// 503 when the database doesn't answer, so an uptime monitor sees an outage the process survives.
+app.get("/health", async (c) => {
+    let timer: Timer | undefined;
+    try {
+        await Promise.race([
+            prisma.$queryRaw`SELECT 1`,
+            new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error("No answer in 5s")), 5_000);
+            }),
+        ]);
+    } catch (err) {
+        return sendError(c, AppError.serviceUnavailable("Database unreachable", err));
+    } finally {
+        clearTimeout(timer);
+    }
+    return c.json({ status: "ok", timestamp: new Date().toISOString() });
+});
 
 // --- Routes ---
 // Default-deny: every /api route needs a session unless authenticate lists it as public,
@@ -125,8 +145,15 @@ app.onError((err, c) => {
         );
     }
 
-    console.error("[Unhandled]", err);
-    return sendErrorRaw(c, "An unexpected error occurred", 500, c.req.path);
+    return sendError(
+        c,
+        new AppError({
+            message: "An unexpected error occurred",
+            status: 500,
+            instance: c.req.path,
+            cause: err,
+        }),
+    );
 });
 
 app.notFound((c) =>

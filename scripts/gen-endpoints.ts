@@ -316,7 +316,7 @@ For what the fields mean, the error cases and worked examples, see [\`api.md\`](
 
 | Method | Path | Access | Status | Input | What it does |
 | --- | --- | --- | --- | --- | --- |
-| GET | \`/health\` | Public | 200 | — | Liveness check (outside \`/api\`) |
+| GET | \`/health\` | Public | 200 | — | Health check, 503 when the database doesn't answer (outside \`/api\`) |
 
 ${sections.join("\n")}`;
 

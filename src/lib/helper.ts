@@ -26,6 +26,5 @@ export const withHandler = <T>(
         )
         .catch((err) => {
             if (err instanceof AppError) return sendError(c, err);
-            console.error("[Unhandled]", err);
             return sendError(c, AppError.internal(undefined, err));
         });
