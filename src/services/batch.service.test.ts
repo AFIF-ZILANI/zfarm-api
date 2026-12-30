@@ -1,6 +1,7 @@
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
 import prisma from "@lib/db";
 import { BatchService } from "./batch.service";
+import { BatchHouseBalanceService } from "./batch-house-balance.service";
 import { AppError } from "@lib/app-error";
 import { farmDay } from "@lib/farm-day";
 import { houseNumber, purgeAuditLog } from "@lib/test-fixtures";
@@ -55,6 +56,10 @@ describe("BatchService", () => {
         expect(batch!.houseBalances.length).toBe(1);
         expect(batch!.houseBalances[0]!.quantity).toBe(1000);
         expect(batch!.houseBalances[0]!.house_id).toBe(houseId);
+
+        // Mobile apps up to 1.2.0 crash on house detail if this is missing.
+        const { balances } = await BatchHouseBalanceService.getAll({ page: 1, limit: 1, batch_id: batch!.id });
+        expect(balances[0]!.batch.phase).toBe("BROODER");
 
         const allocation = await prisma.batchHouseAllocation.findFirst({
             where: { batch_id: batch!.id },

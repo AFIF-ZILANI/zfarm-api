@@ -3,7 +3,6 @@ import { paginationQuerySchema } from "@lib/pagination";
 
 const birdBreed = z.enum(["CLASSIC", "HIBREED", "PAKISTHANI", "KEDERNATH", "FAOMI", "TIGER"]);
 const batchStatus = z.enum(["RUNNING", "CLOSED", "SOLD"]);
-const phase = z.enum(["BROODER", "GROWER"]);
 
 export const createBatchSchema = z.object({
     batch_code: z.string().min(1, "Batch code is required"),
@@ -22,7 +21,6 @@ export const createBatchSchema = z.object({
 export const updateBatchSchema = z.object({
     batch_code: z.string().min(1).optional(),
     breed: birdBreed.optional(),
-    phase: phase.optional(),
     expected_selling_date: z.coerce.date().optional(),
 });
 
@@ -34,7 +32,6 @@ export const closeBatchSchema = z.object({
 export const listBatchesQuerySchema = paginationQuerySchema.extend({
     status: batchStatus.optional(),
     breed: birdBreed.optional(),
-    phase: phase.optional(),
 });
 
 export type CreateBatchInput = z.infer<typeof createBatchSchema> & { recorded_by_id: string };

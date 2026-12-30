@@ -275,10 +275,10 @@ For what the fields mean, the error cases and worked examples, see [`api.md`](ap
 
 | Method | Path | Access | Status | Input | What it does |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/api/batches` | Worker, Manager, Admin | 200 | query: `page`, `limit`, `status`, `breed`, `phase` | Batches fetched successfully |
+| GET | `/api/batches` | Worker, Manager, Admin | 200 | query: `page`, `limit`, `status`, `breed` | Batches fetched successfully |
 | GET | `/api/batches/:id` | Worker, Manager, Admin | 200 | — | Batch fetched successfully |
 | POST | `/api/batches` | Admin | 201 | body: `batch_code`, `breed`, `starting_date?`, `expected_selling_date`, `initial_chick_count`, `init_chicks_avg_wt`, `house_id` | Batch created |
-| PATCH | `/api/batches/:id` | Admin | 200 | body: any of `batch_code`, `breed`, `phase`, `expected_selling_date` | Batch updated |
+| PATCH | `/api/batches/:id` | Admin | 200 | body: any of `batch_code`, `breed`, `expected_selling_date` | Batch updated |
 | POST | `/api/batches/:id/close` | Admin | 200 | body: `status`, `force?` | Batch closed |
 | POST | `/api/batches/:id/finalize` | Admin | 200 | — | Batch finalised |
 

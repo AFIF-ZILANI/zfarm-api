@@ -433,8 +433,6 @@ for (let day = 1; day <= DAYS; day++) {
         notes.push("rest moved; brooder emptied");
         const bh = await prisma.houses.findUniqueOrThrow({ where: { id: H.B } });
         check("brooder auto-CLEANING once emptied", bh.phase === "CLEANING", `phase=${bh.phase}`);
-        const up = await must("admin", "PATCH", `/batches/${BID}`, { phase: "GROWER" });
-        check("batch phase -> GROWER", up?.phase === "GROWER");
     }
 
     // vaccination schedule
@@ -621,7 +619,7 @@ check("end: no live birds left", M.alive.B + M.alive.G === 0, `alive=${M.alive.B
     check("batch closes SOLD with zero birds, no force", closed?.status === "SOLD");
     const again = await api("admin", "POST", `/batches/${BID}/close`, { status: "SOLD" });
     check("probe: closing twice -> 409", again.status === 409, `status ${again.status}`);
-    const edit = await api("admin", "PATCH", `/batches/${BID}`, { phase: "BROODER" });
+    const edit = await api("admin", "PATCH", `/batches/${BID}`, { breed: "CLASSIC" });
     check("probe: editing a closed batch -> 409", edit.status === 409, `status ${edit.status}`);
     const late = await api("worker", "POST", "/mortality-logs", { batch_id: BID, house_id: H.G, count_died: 1, date: T(62, 18) });
     check("probe: mortality on a closed batch is refused", late.status >= 400, `status ${late.status} (live birds = 0 so the balance guard stops it)`);

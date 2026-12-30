@@ -76,11 +76,6 @@ enum BatchStatus {
   SOLD
 }
 
-enum Phase {
-  BROODER
-  GROWER
-}
-
 enum BirdBreeds {
   CLASSIC
   HIBREED
@@ -835,7 +830,6 @@ model Batches {
   id                    String      @id @default(uuid())
   batch_code            String      @unique
   breed                 BirdBreeds
-  phase                 Phase       @default(BROODER)
   status                BatchStatus @default(RUNNING)
   starting_date         DateTime    @default(now())
   expected_selling_date DateTime
