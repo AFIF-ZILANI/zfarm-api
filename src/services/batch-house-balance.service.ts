@@ -20,6 +20,9 @@ export const BatchHouseBalanceService = {
             }),
             prisma.batchHouseBalance.count({ where }),
         ]);
-        return { balances, meta: buildMeta(total, query) };
+        // ponytail: batches have no phase any more, but mobile apps up to 1.2.0 crash on house detail
+        // without one. Drop this map once every phone runs a newer version.
+        const withPhase = balances.map((b) => ({ ...b, batch: { ...b.batch, phase: "BROODER" as const } }));
+        return { balances: withPhase, meta: buildMeta(total, query) };
     },
 };

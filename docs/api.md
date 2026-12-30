@@ -304,7 +304,6 @@ Everything else below is still a real Prisma enum, fixed at deploy time:
 | `AssetStatus` | `ACTIVE`, `RETIRED`, `DISPOSED` |
 | `OrganizationRole` | `MANUFACTURER`, `IMPORTER`, `MARKETER`, `DISTRIBUTOR` |
 | `BatchStatus` (read-only except via `/close`) | `RUNNING`, `CLOSED`, `SOLD` |
-| `Phase` | `BROODER`, `GROWER` |
 | `BirdBreeds` | `CLASSIC`, `HIBREED`, `PAKISTHANI`, `KEDERNATH`, `FAOMI`, `TIGER` |
 | `AllocationReason` (client-choosable) | `TRANSFER`, `ADJUSTMENT` — `INITIAL` is set internally only, on `Batches` create |
 | `TimePeriods` | `MORNING`, `NOON`, `AFTERNOON`, `EVENING`, `NIGHT`, `MIDNIGHT`, `LATENIGHT` |
@@ -736,10 +735,10 @@ something here surprises you.
 
 | Method | Path | Status | Body / Query |
 |---|---|---|---|
-| GET | `/api/batches` | 200 | query: `status?`, `breed?`, `phase?` |
+| GET | `/api/batches` | 200 | query: `status?`, `breed?` |
 | GET | `/api/batches/:id` | 200 | includes `houseBalances: [{ house_id, quantity, house }]` |
 | POST | `/api/batches` | 201 | see below |
-| PATCH | `/api/batches/:id` | 200 | `{ batch_code?, breed?, phase?, expected_selling_date? }` |
+| PATCH | `/api/batches/:id` | 200 | `{ batch_code?, breed?, expected_selling_date? }` |
 | POST | `/api/batches/:id/close` | 200 | `{ status: "CLOSED" \| "SOLD", force?: boolean }` |
 
 **Create body**: `{ batch_code, breed, starting_date?, expected_selling_date, initial_chick_count, init_chicks_avg_wt, house_id, recorded_by_id }`.

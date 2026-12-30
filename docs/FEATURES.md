@@ -63,14 +63,14 @@ module.
 
 ### 2.2 Batches
 
-- **List view**: filter by `status` (RUNNING/CLOSED/SOLD), `breed`, `phase`;
+- **List view**: filter by `status` (RUNNING/CLOSED/SOLD), `breed`;
   sort by starting date, days running, mortality rate.
 - **Create batch**: `batch_code`, `breed`, `initial_chick_count`,
   `init_chicks_avg_wt`, `starting_date`, `expected_selling_date`, initial
   house (creates the `INITIAL` `BatchHouseAllocation` into the brooder house
   in the same transaction as the chick `PurchaseItem`).
 - **Batch detail**, tabbed:
-    - _Overview_ — phase, live bird count, houses currently occupied, age in
+    - _Overview_ — live bird count, houses currently occupied, age in
       days, running mortality %.
     - _House allocations_ — history of moves (`BatchHouseAllocation`); add a
       `TRANSFER` (brooder→grower) or `ADJUSTMENT` (correction) entry.
@@ -303,7 +303,7 @@ exist and who can use them.
   them, quick-action shortcuts.
 - **QR scan**: camera scan of a `StockUnit` code → resolves to bind/consume
   flow, skips manual code entry.
-- **Batch/house info** (read-only): current phase, live bird count, house
+- **Batch/house info** (read-only): live bird count, house
   occupancy.
 - **Own performance history** (read-only): their `PerformanceScoreEntry`
   list and running month-to-date score — visibility, not editability.

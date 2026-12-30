@@ -23,7 +23,6 @@ export const BatchService = {
         const where = {
             ...(query.status !== undefined && { status: query.status }),
             ...(query.breed !== undefined && { breed: query.breed }),
-            ...(query.phase !== undefined && { phase: query.phase }),
         };
         const [batches, total] = await Promise.all([
             prisma.batches.findMany({
@@ -123,15 +122,14 @@ export const BatchService = {
         if (batch.status !== "RUNNING")
             throw AppError.conflict("Cannot edit a batch that isn't RUNNING");
 
-        const { batch_code, breed, phase, expected_selling_date } = data;
-        if (!batch_code && !breed && !phase && !expected_selling_date) {
+        const { batch_code, breed, expected_selling_date } = data;
+        if (!batch_code && !breed && !expected_selling_date) {
             throw AppError.badRequest("No update fields provided");
         }
 
         const changes = {
             ...(batch_code && { batch_code }),
             ...(breed && { breed }),
-            ...(phase && { phase }),
             ...(expected_selling_date && { expected_selling_date }),
         };
         try {
