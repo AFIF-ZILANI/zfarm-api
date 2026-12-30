@@ -50,6 +50,16 @@ export async function batchInHouseOn(tx: Prisma.TransactionClient, house_id: str
     return null;
 }
 
+/** A phone's clock can run a little fast; a use logged just before the farm day turns still counts. */
+const CLOCK_SLACK_MS = 10 * 60_000;
+
+/** Stock can't be used on a farm day that hasn't come. Later *today* is fine: a day picked without a time
+ *  is sent as noon, which is still ahead in the morning. */
+export function assertNotFutureDay(date: Date) {
+    if (farmDay(date) > farmDay(new Date(Date.now() + CLOCK_SLACK_MS)))
+        throw AppError.badRequest("The date can't be in the future");
+}
+
 /** batch_id for a consumption: the one given, else whoever was in the house that day; refused if final. */
 export async function batchForUsage(
     tx: Prisma.TransactionClient,
@@ -57,6 +67,7 @@ export async function batchForUsage(
     date: Date,
     batch_id: string | undefined,
 ): Promise<string | undefined> {
+    assertNotFutureDay(date);
     const id = batch_id ?? (await batchInHouseOn(tx, house_id, date))?.id;
     if (id !== undefined) await assertBatchOpen(tx, id);
     return id;

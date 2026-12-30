@@ -3,6 +3,7 @@ import prisma from "@lib/db";
 import { ConsumptionService } from "./consumption.service";
 import { StockUnitService } from "./stock-unit.service";
 import { ItemService } from "./item.service";
+import { farmDayEnd, farmDayStart } from "@lib/farm-day";
 import { houseNumber, sharedWarehouseId, provisionPrinted } from "@lib/test-fixtures";
 
 let houseId: string;
@@ -598,5 +599,45 @@ describe("ConsumptionService aggregate house-balance validation", () => {
         });
         expect(ledgerEntry?.location_type).toBe("HOUSE");
         expect(ledgerEntry?.location_id).toBe(house.id);
+    });
+
+    test("house stock: too much names the unit, tomorrow is refused, later today is fine, same-time draws list newest first", async () => {
+        const house = await prisma.houses.create({
+            data: { name: "Day Rules House", type: "GROWER", number: houseNumber() },
+        });
+        await prisma.stockLedger.create({
+            data: {
+                item_id: feedItemId,
+                quantity: 10,
+                direction: "IN",
+                reason: "TRANSFER",
+                ref_type: "TRANSFER",
+                ref_id: crypto.randomUUID(),
+                idempotency_key: crypto.randomUUID(),
+                location_type: "HOUSE",
+                location_id: house.id,
+            },
+        });
+        const draw = (quantity: number, date: Date) =>
+            ConsumptionService.create({
+                house_id: house.id,
+                item_id: feedItemId,
+                quantity,
+                unit: "BAG",
+                date,
+                recorded_by_id: profileId,
+            });
+
+        await expect(draw(11, new Date())).rejects.toThrow("Only 10 bag of this item");
+        const tomorrow = new Date(farmDayEnd(new Date()).getTime() + 86_400_000);
+        await expect(draw(1, tomorrow)).rejects.toThrow("future");
+
+        // A day picked without a time is sent as noon, which can still be ahead of the clock.
+        const laterToday = new Date(farmDayStart(new Date()).getTime() + 86_400_000 - 1);
+        const ids: string[] = [];
+        for (const q of [1, 2, 3]) ids.push((await draw(q, laterToday))!.id);
+        createdConsumptionIds.push(...ids);
+        const { consumptions } = await ConsumptionService.getAll({ house_id: house.id, page: 1, limit: 10 });
+        expect(consumptions.map((c) => c.id)).toEqual(ids.reverse());
     });
 });

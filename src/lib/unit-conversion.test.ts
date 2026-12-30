@@ -20,7 +20,7 @@ describe("toBaseQuantity", () => {
             data: { item_id: itemId, unit: "BAG", factor_to_base: 50, is_purchasable: true, is_usable: true },
         });
         await prisma.itemUnit.create({
-            data: { item_id: itemId, unit: "MON_40KG", factor_to_base: 40, is_purchasable: true, is_usable: false },
+            data: { item_id: itemId, unit: "CONTAINER", factor_to_base: 40, is_purchasable: true, is_usable: false },
         });
     });
 
@@ -45,7 +45,7 @@ describe("toBaseQuantity", () => {
     });
 
     test("rejects a purchase-only unit when converting for USABLE purpose", async () => {
-        await expect(toBaseQuantity(prisma, itemId, "MON_40KG", 1, "USABLE")).rejects.toMatchObject({
+        await expect(toBaseQuantity(prisma, itemId, "CONTAINER", 1, "USABLE")).rejects.toMatchObject({
             status: 400,
         });
     });

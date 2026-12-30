@@ -1,7 +1,12 @@
 import { itemUnitsWithLabel } from "@lib/item-units";
 import prisma from "@lib/db";
 import { Prisma } from "../../prisma/generated/prisma/client";
-import { assertBatchOpen, batchForUsage, batchInHouseOn } from "@lib/batch-guards";
+import {
+    assertBatchOpen,
+    assertNotFutureDay,
+    batchForUsage,
+    batchInHouseOn,
+} from "@lib/batch-guards";
 import { audit } from "@lib/audit";
 import { farmDay } from "@lib/farm-day";
 import { assertHouseActive } from "@lib/active-guards";
@@ -54,7 +59,8 @@ export const ConsumptionService = {
                     recorded_by: { select: { id: true, name: true } },
                     fixed_by: { select: { id: true, name: true } },
                 },
-                orderBy: { date: "desc" },
+                // Records of one day often share a time (noon); without a tiebreak they shuffle between pages.
+                orderBy: [{ date: "desc" }, { created_at: "desc" }, { id: "desc" }],
                 ...toSkipTake(query),
             }),
             prisma.consumption.count({ where }),
@@ -192,8 +198,12 @@ export async function drawConsumption(tx: Prisma.TransactionClient, data: Create
         // transferred to this house and not yet used.
         const available = await getItemLocationBalance(tx, data.item_id, "HOUSE", data.house_id);
         if (available.lessThan(base_quantity)) {
+            const item = await tx.item.findUniqueOrThrow({
+                where: { id: data.item_id },
+                select: { unit: true },
+            });
             throw AppError.conflict(
-                `Only ${available.toString()} of this item is on hand at this house`,
+                `Only ${available.toString()} ${unitWord(item.unit)} of this item is on hand at this house`,
             );
         }
     }
@@ -344,7 +354,7 @@ export async function fixConsumption(
 
     // ── date and batch ──
     const date = input.date ?? c.date;
-    if (date.getTime() > Date.now()) throw AppError.badRequest("The date can't be in the future");
+    assertNotFutureDay(date);
     let batch_id = c.batch_id;
     // Only a different farm day can mean a different batch; a new time on the same day keeps the record's.
     if (farmDay(date).getTime() !== farmDay(c.date).getTime()) {
